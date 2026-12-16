@@ -14,7 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CLEAN_INTERVAL: Duration = Duration::from_secs(60);
+const CLEAN_INTERVAL: Duration = Duration::from_hours(24);
+const REOPEN_INTERVAL: Duration = Duration::from_secs(60);
 
 // CPR 的工作目录为 <runtime_data_dir>/plugins/plugin-<随机值>，临时解包目录在卸载进程时删除
 fn database(instance: &str) -> Result<PathBuf, ()> {
@@ -184,8 +185,14 @@ pub(super) fn run(rx: Receiver<Job>, instance: &str, dropped: &AtomicU64) {
     let mut connection = open(instance).ok();
     let mut last_check = Instant::now();
     loop {
-        let job = rx.recv_timeout(CLEAN_INTERVAL.saturating_sub(last_check.elapsed()));
-        if last_check.elapsed() >= CLEAN_INTERVAL {
+        // 库不可用时独立重试连接，不让每日清理间隔延长故障恢复时间
+        let interval = if connection.is_some() {
+            CLEAN_INTERVAL
+        } else {
+            REOPEN_INTERVAL
+        };
+        let job = rx.recv_timeout(interval.saturating_sub(last_check.elapsed()));
+        if last_check.elapsed() >= interval {
             if let Some(db) = &connection {
                 if cleanup(db).is_err() {
                     connection = None;
