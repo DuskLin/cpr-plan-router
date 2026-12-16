@@ -2,6 +2,7 @@
 
 mod catalog;
 
+use crate::history::History;
 use crate::settings::{Settings, Snapshot};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -21,6 +22,8 @@ pub fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "api/settings"),
         ("POST", "api/settings"),
+        ("GET", "api/keys"),
+        ("POST", "api/records"),
         ("GET", "api/accounts"),
         ("POST", "api/catalog"),
     ]
@@ -48,7 +51,9 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "routing".into(),
             title: "Plan 模式路由".into(),
-            description: Some("分别设置 Plan 和非 Plan 的模型范围及范围外处理方式".into()),
+            description: Some(
+                "按 Client Key 配置 Plan 和非 Plan 的模型范围，查看最近 30 天的请求记录".into(),
+            ),
             entry: "web/index.html".into(),
             icon: None,
         }],
@@ -74,8 +79,9 @@ fn state_error(error: PluginFault) -> ApiError {
 pub async fn handle(
     call: TypedCall<ManagementRequest>,
     settings: Arc<Settings>,
+    records: Arc<History>,
 ) -> Result<TypedReply<ManagementResponse>, PluginFault> {
-    let (status, body) = match route(call, &settings).await {
+    let (status, body) = match route(call, &settings, &records).await {
         Ok(data) => (200, data),
         Err((status, msg)) => (status, json!({"error":{"message":msg}})),
     };
@@ -88,7 +94,11 @@ pub async fn handle(
     })
     .with_payload(payload))
 }
-async fn route(call: TypedCall<ManagementRequest>, settings: &Settings) -> Result<Value, ApiError> {
+async fn route(
+    call: TypedCall<ManagementRequest>,
+    settings: &Settings,
+    records: &History,
+) -> Result<Value, ApiError> {
     let request = &call.request;
     if !request.query.is_empty()
         || call.payload.len() > 256 * 1024
@@ -97,6 +107,20 @@ async fn route(call: TypedCall<ManagementRequest>, settings: &Settings) -> Resul
         return Err((400, "管理请求格式无效或超出大小限制"));
     }
     match (request.method.as_str(), request.path.as_str()) {
+        ("POST", "api/records") => {
+            let query: crate::history::Query =
+                serde_json::from_slice(&call.payload).map_err(|_| (400, "请求记录筛选条件无效"))?;
+            if !query.valid() {
+                return Err((400, "分页或筛选条件无效"));
+            }
+            records.list(query).await.map_err(|_| {
+                (
+                    503,
+                    "请求记录暂不可用，请检查插件数据目录的写入权限和磁盘空间",
+                )
+            })
+        }
+        ("GET", "api/keys") => catalog::keys(&call.host).await,
         ("GET", "api/accounts") => catalog::accounts(&call.host).await,
         ("POST", "api/catalog") => {
             let selection: Selection =

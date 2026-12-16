@@ -1,7 +1,71 @@
 // @env browser
 import type { PluginHost } from '@/api/host'
 import type { Snapshot } from '@/api/modules/models'
+import type { RecordQuery, RequestRow } from '@/api/modules/records'
 import { applyTheme, createTheme } from '@codex-proxy/ui/theme'
+
+function previewRecords(filter: RecordQuery) {
+  const now = Date.now()
+  const rows = Array.from({ length: 24 }, (_, i): RequestRow => {
+    const plan = i % 3 !== 1
+    const action = plan
+      ? (i % 2
+          ? 'allowed'
+          : 'fallback')
+      : (i % 2
+          ? 'pass'
+          : 'allowed')
+    const requested = action === 'fallback'
+      ? 'swift-code'
+      : action === 'pass'
+        ? 'atlas-max'
+        : plan ? 'atlas-pro' : 'swift-mini'
+    const routed = action === 'fallback'
+      ? 'atlas-max'
+      : requested
+    const failed = i % 9 === 3
+    return {
+      id: `demo-${String(i + 1).padStart(3, '0')}`,
+      clientKeyId: i % 3 === 0
+        ? 'dev'
+        : 'team',
+      startedAt: now - 1000 * i * 108,
+      endpoint: '/v1/responses',
+      decision: {
+        requested,
+        routed,
+        plan,
+        action,
+        effort: plan ? 'high' : 'medium',
+      },
+      outcome: i === 5
+        ? null
+        : {
+            status: failed ? 'failed' : 'succeeded',
+            code: failed ? 503 : 200,
+            upstream: routed,
+            input: failed
+              ? null
+              : 1830 + i * 472,
+            output: failed
+              ? null
+              : 372 + i * 86,
+            latencyMs: failed
+              ? 245
+              : 8930 - i * 250,
+          },
+    }
+  }).filter(row => (filter.plan === null || row.decision.plan === filter.plan)
+    && (!filter.clientKeyId || row.clientKeyId === filter.clientKeyId)
+    && [row.decision.requested, row.decision.routed, row.id].some(value => value.includes(filter.search.toLowerCase())))
+  const { pageSize, page } = filter
+  return {
+    items: rows.slice((page - 1) * pageSize, page * pageSize),
+    page,
+    total: rows.length,
+    missedUpdates: 0,
+  }
+}
 
 export function installPreviewHost() {
   if (!import.meta.env.DEV || window.codexProxyPlugin)
@@ -12,12 +76,33 @@ export function installPreviewHost() {
       ? 'dark'
       : 'light',
   }))
-  let snapshot: Snapshot = JSON.parse(sessionStorage.getItem('preview-policies') ?? 'null') ?? { version: null, models: null }
+  let snapshot: Snapshot = JSON.parse(sessionStorage.getItem('preview-ranges') ?? 'null') ?? { version: null, models: null }
   const host: PluginHost = {
     version: 2,
     async request({ method, path, body }) {
       let status = 200
       let result: unknown = snapshot
+      if (path === 'api/records') {
+        if (query.has('offline')) {
+          status = 503
+          result = {
+            error: { message: '请求记录暂不可用，请检查插件数据目录的写入权限和磁盘空间' },
+          }
+        }
+        else {
+          result = previewRecords(JSON.parse(body!))
+        }
+      }
+      if (path === 'api/keys') {
+        result = {
+          keys: [
+            { id: 'dev', name: '个人开发', enabled: true },
+            { id: 'team', name: '工程团队', enabled: true },
+            { id: 'qa', name: '验收环境', enabled: true },
+            { id: 'old', name: '旧项目', enabled: false },
+          ],
+        }
+      }
       if (path === 'api/accounts') {
         result = {
           accounts: query.has('manual')
@@ -48,7 +133,7 @@ export function installPreviewHost() {
         }
         else {
           snapshot = { ...next, version: (snapshot.version ?? 0) + 1 }
-          sessionStorage.setItem('preview-policies', JSON.stringify(snapshot))
+          sessionStorage.setItem('preview-ranges', JSON.stringify(snapshot))
           result = snapshot
         }
       }

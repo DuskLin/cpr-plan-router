@@ -1,4 +1,4 @@
-//! 未保存时透传。页面与请求使用同一份快照，写入成功后再生效。
+//! 未保存时透传，页面与请求使用同一份快照，写入成功后再生效
 
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -30,26 +30,25 @@ struct Policy {
     outside: Outside,
 }
 
+fn valid_ids(ids: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    ids.len() <= 256
+        && ids.iter().all(|id| {
+            !id.is_empty()
+                && id.trim() == id
+                && id.len() <= 256
+                && !id.chars().any(char::is_control)
+                && seen.insert(id)
+        })
+}
+
 impl Policy {
     fn validate(&self) -> Result<(), &'static str> {
-        let mut seen = HashSet::new();
-        if self.allowed.len() > 256 {
-            return Err("每种模式最多选择 256 个模型");
-        }
-        for id in &self.allowed {
-            if id.is_empty()
-                || id.trim() != id
-                || id.len() > 256
-                || id.chars().any(char::is_control)
-            {
-                return Err("请检查模型 ID，不能留空或包含首尾空格");
-            }
-            if !seen.insert(id) {
-                return Err("同一模式的模型不能重复");
-            }
+        if !valid_ids(&self.allowed) {
+            return Err("请检查模型 ID，每种模式最多选择 256 个不同的模型");
         }
         if let Outside::Fallback { model } = &self.outside
-            && !seen.contains(model)
+            && !self.allowed.contains(model)
         {
             return Err("回退模型必须在当前模式的模型范围内");
         }
@@ -67,29 +66,53 @@ impl Policy {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Models {
+    // 仅明确提交 null 才代表全部 Key，省略字段也不能意外扩大范围
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    client_key_ids: Option<Vec<String>>,
     plan: Policy,
     non_plan: Policy,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Action {
+    Allowed,
+    Pass,
+    Fallback,
+}
+
 impl Models {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self
+            .client_key_ids
+            .as_ref()
+            .is_some_and(|ids| ids.is_empty() || !valid_ids(ids))
+        {
+            return Err("请选择 1 至 256 个不同的 Client Key，或明确勾选全部 Key");
+        }
         self.plan.validate()?;
         self.non_plan.validate()
     }
 
-    pub fn fallback(&self, plan: bool, requested: &str) -> Option<&str> {
+    pub fn applies_to(&self, client: &str) -> bool {
+        self.client_key_ids
+            .as_ref()
+            .is_none_or(|keys| keys.iter().any(|id| id == client))
+    }
+
+    pub fn resolve(&self, plan: bool, requested: &str) -> (Action, Option<&str>) {
         let policy = if plan { &self.plan } else { &self.non_plan };
+        if policy.allowed.iter().any(|id| id == requested) {
+            return (Action::Allowed, None);
+        }
         match &policy.outside {
-            Outside::Pass {} => None,
-            Outside::Fallback { model } if !policy.allowed.iter().any(|id| id == requested) => {
-                Some(model)
-            }
-            Outside::Fallback { .. } => None,
+            Outside::Pass {} => (Action::Pass, None),
+            Outside::Fallback { model } => (Action::Fallback, Some(model)),
         }
     }
 }
 
-// 旧版会把所有请求改为固定模型。迁移后只有该模型在范围内，其他请求仍回退到它。
+// 旧版会把所有请求改为固定模型，迁移后只有该模型在范围内，其他请求仍回退到它
 pub async fn migrate(
     call: TypedCall<StateMigrationRequest>,
 ) -> Result<TypedReply<StateMigrationResult>, PluginFault> {
@@ -113,6 +136,8 @@ pub async fn migrate(
         }
         let old: Fixed = serde_json::from_value(record.value).map_err(|_| invalid())?;
         let models = Models {
+            // v0.1.0 只使用宿主的 request 绑定，升级后保持原有范围
+            client_key_ids: None,
             plan: Policy::fixed(old.plan),
             non_plan: Policy::fixed(old.non_plan),
         };
@@ -187,7 +212,7 @@ impl Settings {
             value: serde_json::to_value(&models).map_err(|_| invalid())?,
         };
         let mut current = self.0.write().await;
-        // 提交中断或版本冲突时，让下一次读取重新向宿主获取最新值。
+        // 提交中断或版本冲突时，让下一次读取重新向宿主获取最新值
         *current = None;
         let reply = host
             .call(

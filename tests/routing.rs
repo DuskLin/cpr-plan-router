@@ -6,7 +6,7 @@ use gateway_plugin_sdk::{
     client::{read_frame, write_frame},
 };
 use serde_json::{Value, json};
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 struct Peer {
@@ -15,11 +15,24 @@ struct Peer {
     rx: ChildStdout,
     id: u64,
     state: Option<Value>,
+    root: Arc<tempfile::TempDir>,
+    instance: String,
 }
 
 impl Peer {
     async fn start() -> Self {
+        Self::at(Arc::new(tempfile::tempdir().unwrap()), "test").await
+    }
+    async fn at(root: Arc<tempfile::TempDir>, instance: &str) -> Self {
+        let plugins = root.path().join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let work = tempfile::Builder::new()
+            .prefix("plugin-")
+            .tempdir_in(plugins)
+            .unwrap()
+            .keep();
         let mut child = Command::new(env!("CARGO_BIN_EXE_plan-router"))
+            .current_dir(work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -31,13 +44,15 @@ impl Peer {
             _child: child,
             id: 1,
             state: None,
+            root,
+            instance: instance.into(),
         };
         let manifest = Manifest::from_author_slice(include_bytes!("../plugin.json")).unwrap();
         let handshake = Handshake {
             protocol_version: PROTOCOL_VERSION,
             artifact_sha256: "a".repeat(64),
             plugin_id: manifest.plugin_id().unwrap(),
-            instance_id: "test".into(),
+            instance_id: instance.into(),
             generation: 1,
             incarnation: "test".into(),
             configuration: json!({}),
@@ -51,6 +66,7 @@ impl Peer {
         };
         assert_eq!(result["contributes"]["middleware"]["version"], 6);
         assert_eq!(result["contributes"]["management"]["version"], 2);
+        assert_eq!(result["contributes"]["observer"]["version"], 2);
         p
     }
 
@@ -89,14 +105,23 @@ impl Peer {
         let register = stage == Stage::Registration;
         let context = CallContext {
             call_id: id,
-            instance_id: "test".into(),
+            instance_id: self.instance.clone(),
             generation: 1,
             incarnation: "test".into(),
             stage,
-            timeout_ms: if register { 5000 } else { 30000 },
+            timeout_ms: if register {
+                5000
+            } else if stage == Stage::Observation {
+                2000
+            } else {
+                30000
+            },
             resource_stream: matches!(stage, Stage::Request | Stage::Attempt),
             resource_scope_id: format!("scope-{id}"),
-            request_id: Some("request".into()),
+            request_id: params["request_id"]
+                .as_str()
+                .or_else(|| params["data"]["request_id"].as_str())
+                .map(str::to_owned),
             attempt_id: None,
             account_id: None,
             credential_revision: None,
@@ -106,6 +131,7 @@ impl Peer {
             Stage::Registration => "plugin.register",
             Stage::Management => "management.handle",
             Stage::Configuration => "plugin.state.migrate",
+            Stage::Observation => "observer.observe",
             _ => "middleware.handle",
         };
         self.send(
@@ -149,6 +175,9 @@ impl Peer {
         self.as_key("key", body, protocol).await
     }
     async fn as_key(&mut self, key: &str, body: Value, protocol: &str) -> u64 {
+        self.with_id("request", key, body, protocol).await
+    }
+    async fn with_id(&mut self, request_id: &str, key: &str, body: Value, protocol: &str) -> u64 {
         let path = match protocol {
             "openai" => "/v1/responses",
             "anthropic" => "/v1/messages",
@@ -161,7 +190,7 @@ impl Peer {
         } else {
             "http_json"
         };
-        self.call(Stage::Request,json!({"settings_sources":{},"client_key_id":key,"account_group_ids":[],"request_id":"request","mount":"request","operation":"generate","protocol":protocol,"endpoint":path,"model":body["model"],"transport":transport}),body.to_string().into_bytes()).await
+        self.call(Stage::Request,json!({"settings_sources":{},"client_key_id":key,"account_group_ids":[],"request_id":request_id,"mount":"request","operation":"generate","protocol":protocol,"endpoint":path,"model":body["model"],"transport":transport}),body.to_string().into_bytes()).await
     }
     async fn next(&mut self) -> (u64, Value) {
         let (id, params, wire) = self.callback("host.middleware.next").await;
@@ -291,7 +320,7 @@ async fn stream_keeps_frame_bytes_and_binds_websocket_continuation() {
 
 fn draft(plan: &str, non_plan: &str, version: Option<u64>) -> Value {
     let fixed = |id: &str| json!({"allowed":[id],"outside":{"action":"fallback","model":id}});
-    json!({"version":version,"models":{"plan":fixed(plan),"nonPlan":fixed(non_plan)}})
+    json!({"version":version,"models":{"clientKeyIds":null,"plan":fixed(plan),"nonPlan":fixed(non_plan)}})
 }
 impl Peer {
     async fn save(&mut self, models: Value, version: u64) {
@@ -316,7 +345,7 @@ impl Peer {
     }
     async fn routed(&mut self, mut body: Value, protocol: &str, expected: &str) {
         self.request(body.clone(), protocol).await;
-        // 一次 next 前没有 HTTP、模型推理或密钥回调。
+        // 一次 next 前没有 HTTP、模型推理或密钥回调
         let (id, actual) = self.next().await;
         body["model"] = json!(expected);
         assert_eq!(actual, body);
@@ -501,7 +530,7 @@ async fn downstream_error_is_not_replayed_and_cancel_releases_call() {
 #[tokio::test]
 async fn scope_and_fallback_are_evaluated_separately_in_each_mode() {
     let mut p = Peer::start().await;
-    let mut rules = json!({"version":null,"models":{
+    let mut rules = json!({"version":null,"models":{"clientKeyIds":null,
         "plan":{"allowed":["A","B","shared"],"outside":{"action":"fallback","model":"B"}},
         "nonPlan":{"allowed":["D","E","shared"],"outside":{"action":"pass"}}
     }});
@@ -602,4 +631,307 @@ async fn migrate_fixed_settings_preserves_routing_and_rejects_broken_values() {
     )
     .await;
     assert!(matches!(p.recv().await.message, Message::Error { .. }));
+}
+
+#[tokio::test]
+async fn only_selected_keys_apply_either_policy_and_scope_updates_immediately() {
+    let mut p = Peer::start().await;
+    let mut next = draft("A", "B", None);
+    next["models"]["clientKeyIds"] = json!(["dev", "qa"]);
+    p.save(next.clone(), 1).await;
+    for (marker, target) in [(PLAN, "A"), (DEFAULT, "B")] {
+        let req = json!({"model":"unlisted","instructions":marker,"input":"test","reasoning":{"effort":"low"}});
+        for key in ["other", "DEV", "dev-2"] {
+            p.as_key(key, req.clone(), "openai").await;
+            p.preserved().await;
+        }
+        for key in ["dev", "qa"] {
+            p.as_key(key, req.clone(), "openai").await;
+            let (id, r) = p.next().await;
+            assert_eq!(r["model"], target);
+            assert_eq!(r["reasoning"]["effort"], "low");
+            p.finish(id).await;
+        }
+    }
+    next["version"] = json!(1);
+    next["models"]["clientKeyIds"] = json!(["qa"]);
+    p.save(next, 2).await;
+    let req = json!({"model":"C","input":"next"});
+    p.as_key("dev", req.clone(), "openai").await;
+    p.preserved().await;
+    let mut restarted = Peer::start().await;
+    restarted.state = p.state;
+    restarted.as_key("dev", req.clone(), "openai").await;
+    restarted.preserved().await;
+    restarted.as_key("qa", req, "openai").await;
+    let (id, body) = restarted.next().await;
+    assert_eq!(body["model"], "B");
+    restarted.finish(id).await;
+}
+
+#[tokio::test]
+async fn explicit_all_is_required_and_key_directory_is_paginated() {
+    let mut p = Peer::start().await;
+    for ids in [
+        None,
+        Some(json!([])),
+        Some(json!(["dev", "dev"])),
+        Some(json!([" "])),
+    ] {
+        let mut invalid = draft("A", "B", None);
+        if let Some(ids) = ids {
+            invalid["models"]["clientKeyIds"] = ids
+        } else {
+            invalid["models"]
+                .as_object_mut()
+                .unwrap()
+                .remove("clientKeyIds");
+        }
+        p.admin("api/settings", Some(invalid)).await;
+        p.result(400).await;
+    }
+    p.admin("api/keys", None).await;
+    for (cursor, next, name, enabled) in [
+        (Value::Null, json!("p2"), "dev", true),
+        (json!("p2"), Value::Null, "old", false),
+    ] {
+        let (id, params, body) = p.callback("host.keys.list").await;
+        assert!(body.is_empty());
+        assert_eq!(params["cursor"], cursor);
+        p.reply(
+            id,
+            json!({"keys":[{"id":name,"name":"team","enabled":enabled}],"next_cursor":next}),
+            vec![],
+        )
+        .await;
+    }
+    assert_eq!(
+        p.result(200).await,
+        json!({"keys":[{"id":"dev","name":"team","enabled":true},{"id":"old","name":"team","enabled":false}]})
+    );
+    p.save(draft("A", "B", None), 1).await;
+    p.as_key("future", json!({"model":"C","input":"test"}), "openai")
+        .await;
+    let (id, body) = p.next().await;
+    assert_eq!(body["model"], "B");
+    p.finish(id).await;
+}
+
+impl Peer {
+    async fn completed(&mut self, id: &str, key: &str, success: bool) {
+        let outcome = if success { "succeeded" } else { "failed" };
+        self.call(Stage::Observation,json!({"event":"request_completed","data":{
+            "event_id":format!("end-{id}"),"request_id":id,"config_revision":1,
+            "operation":"generate","client_key_id":key,"upstream_model":"upstream",
+            "completed_at_ms":12345,"terminal":{"outcome":outcome,"send_state":"sent","attempt_count":1,"client_status_code":if success{200}else{503}},
+            "usage":{"input_tokens":125,"output_tokens":21,"timings":{"latency_ms":320}}
+        }}),vec![]).await;
+        assert!(matches!(self.recv().await.message, Message::Result { .. }));
+    }
+    async fn records(&mut self) -> Value {
+        self.list(json!({"page":1,"pageSize":100})).await["items"].clone()
+    }
+    async fn list(&mut self, query: Value) -> Value {
+        self.admin("api/records", Some(query)).await;
+        self.result(200).await
+    }
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(
+            self.root
+                .path()
+                .join("dusklin.plan-router")
+                .join(format!("{}.sqlite3", self.instance)),
+        )
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn history_joins_by_request_and_key_redacts_content_and_survives_restart() {
+    let mut p = Peer::start().await;
+    let mut rule = draft("planner", "worker", None);
+    rule["models"]["clientKeyIds"] = json!(["dev"]);
+    rule["models"]["nonPlan"]["outside"] = json!({"action":"pass"});
+    p.save(rule, 1).await;
+    let task = json!({"model":"entry","input":"PRIVATE_TASK","instructions":PLAN,"reasoning":{"effort":"high"}});
+    p.with_id("bypass", "other", task.clone(), "openai").await;
+    p.preserved().await;
+    p.completed("bypass", "other", true).await;
+    assert!(p.records().await.as_array().unwrap().is_empty());
+    p.with_id("plan-req", "dev", task, "openai").await;
+    let (id, _) = p.next().await;
+    p.finish(id).await;
+    p.completed("plan-req", "other", true).await;
+    assert!(p.records().await[0]["outcome"].is_null());
+    p.with_id(
+        "normal",
+        "dev",
+        json!({"model":"entry","input":"PRIVATE_TASK"}),
+        "openai",
+    )
+    .await;
+    p.preserved().await;
+    p.completed("normal", "dev", false).await;
+    p.completed("plan-req", "dev", true).await;
+    p.completed("plan-req", "dev", false).await;
+    let rows = p.records().await;
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert!(!rows.to_string().contains("PRIVATE_TASK"));
+    let raw: String = p
+        .db()
+        .query_row(
+            "SELECT group_concat(decision || outcome) FROM requests",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!raw.contains("PRIVATE_TASK"));
+    let plan = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "plan-req")
+        .unwrap();
+    assert_eq!(
+        plan["decision"],
+        json!({"plan":true,"requested":"entry","routed":"planner","action":"fallback","effort":"high"})
+    );
+    assert_eq!(
+        plan["outcome"],
+        json!({"status":"succeeded","code":200,"upstream":"upstream","input":125,"output":21,"latencyMs":320})
+    );
+    let normal = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "normal")
+        .unwrap();
+    assert_eq!(normal["decision"]["plan"], false);
+    assert_eq!(normal["decision"]["action"], "pass");
+    assert_eq!(normal["outcome"]["status"], "failed");
+    let root = p.root.clone();
+    p._child.kill().await.unwrap();
+    drop(p);
+    let mut restarted = Peer::at(root.clone(), "test").await;
+    assert_eq!(restarted.records().await, rows);
+    let mut other = Peer::at(root, "second").await;
+    assert_eq!(other.records().await, json!([]));
+}
+
+#[tokio::test]
+async fn sqlite_keeps_more_than_200_rows_and_pages_filtered_results() {
+    let mut p = configured().await;
+    for i in 0..204 {
+        let id = format!("id-{i:03}");
+        let key = if i % 2 == 0 { "dev" } else { "team" };
+        p.with_id(&id, key, json!({"model":"worker","input":"work"}), "openai")
+            .await;
+        p.preserved().await;
+        p.completed(&id, key, true).await;
+    }
+    let results = p
+        .list(json!({"page":3,"pageSize":100,"plan":false,"search":"WoRk"}))
+        .await;
+    assert_eq!(results["total"], 204);
+    assert_eq!(results["missedUpdates"], 0);
+    assert_eq!(results["items"].as_array().unwrap().len(), 4);
+    assert_eq!(results["items"][3]["id"], "id-000");
+    assert_eq!(results["items"][0]["decision"]["action"], "allowed");
+    let filtered = p
+        .list(json!({"page":99,"pageSize":10,"clientKeyId":"team","search":"id-00"}))
+        .await;
+    assert_eq!(filtered["total"], 5);
+    assert_eq!(filtered["page"], 1);
+    assert_eq!(filtered["items"][0]["id"], "id-009");
+    for filter in [
+        json!({"plan":true}),
+        json!({"clientKeyId":"unknown"}),
+        json!({"search":"%_'"}),
+    ] {
+        let mut q = json!({"page":1,"pageSize":10});
+        q.as_object_mut()
+            .unwrap()
+            .extend(filter.as_object().unwrap().clone());
+        assert_eq!(p.list(q).await["total"], 0);
+    }
+    for q in [
+        json!({"page":0,"pageSize":1}),
+        json!({"page":1,"pageSize":101}),
+        json!({"page":1,"pageSize":1,"other":true}),
+    ] {
+        p.admin("api/records", Some(q)).await;
+        p.result(400).await;
+    }
+}
+
+#[tokio::test]
+async fn sqlite_filters_expired_rows_immediately_and_deletes_on_reopen() {
+    let mut p = configured().await;
+    for id in ["keep", "expire"] {
+        p.with_id(
+            id,
+            "dev",
+            json!({"model":"worker","input":"work"}),
+            "openai",
+        )
+        .await;
+        p.preserved().await;
+    }
+    assert_eq!(p.records().await.as_array().unwrap().len(), 2);
+    let db = p.db();
+    db.execute("UPDATE requests SET started_at=started_at-(CASE id WHEN 'keep' THEN 29 ELSE 31 END)*86400000",[]).unwrap();
+    let retained = p.records().await;
+    assert_eq!(retained.as_array().unwrap().len(), 1);
+    assert_eq!(retained[0]["id"], "keep");
+    let mut restarted = Peer::at(p.root.clone(), "test").await;
+    assert_eq!(restarted.records().await, retained);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sqlite_unavailable_reports_failure_without_affecting_routing() {
+    let root = Arc::new(tempfile::tempdir().unwrap());
+    std::fs::write(root.path().join("dusklin.plan-router"), "occupied").unwrap();
+    let mut p = Peer::at(root, "test").await;
+    p.save(draft("planner", "worker", None), 1).await;
+    p.routed(json!({"model":"other","input":"work"}), "openai", "worker")
+        .await;
+    p.admin("api/records", Some(json!({"page":1,"pageSize":20})))
+        .await;
+    let error = p.result(503).await;
+    assert!(!error.to_string().contains(p.root.path().to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn sqlite_flushes_pending_records_on_normal_shutdown() {
+    let mut p = configured().await;
+    assert_eq!(p.records().await, json!([]));
+    let db = p.db();
+    // 暂时占用写锁，测试记录排队时的业务响应与正常退出
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    p.with_id(
+        "last",
+        "dev",
+        json!({"model":"worker","input":"work"}),
+        "openai",
+    )
+    .await;
+    p.preserved().await;
+    p.completed("last", "dev", true).await;
+    p.send(Message::Shutdown, vec![]).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    db.execute_batch("COMMIT").unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(6), p._child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.success());
+    let mut restarted = Peer::at(p.root.clone(), "test").await;
+    let rows = restarted.records().await;
+    assert_eq!(rows[0]["id"], "last");
+    assert_eq!(rows[0]["outcome"]["status"], "succeeded");
 }

@@ -1,16 +1,24 @@
 <script setup lang="ts">
 import type { Snapshot } from '@/api/modules/models'
-import { ZAlert, ZButton, ZCard, ZConfigProvider, ZSelect } from '@codex-proxy/ui'
+import { ZAlert, ZButton, ZCard, ZConfigProvider, ZSegmented, ZSelect } from '@codex-proxy/ui'
 import { zhHans } from '@codex-proxy/ui/locale'
-import { Check, Save } from '@lucide/vue'
+import { Check, List, Save, Settings2 } from '@lucide/vue'
 import { computed, onMounted, shallowRef } from 'vue'
 import { emptyPolicy, policyError, settings } from './api/modules/models'
+import KeyScope from './components/KeyScope.vue'
 import ModelField from './components/ModelField.vue'
+import RequestRecords from './components/RequestRecords.vue'
 import { useCatalog } from './composables/useCatalog'
 
 defineProps<{ preview: boolean }>()
 const { models, options, selected, loading, warning } = useCatalog()
+const tab = shallowRef('settings')
+const tabs = [
+  { label: '路由设置', value: 'settings', icon: Settings2 },
+  { label: '请求记录', value: 'records', icon: List },
+]
 const current = shallowRef<Snapshot>()
+const clientKeyIds = shallowRef<string[] | null>([])
 const plan = shallowRef(emptyPolicy())
 const nonPlan = shallowRef(emptyPolicy())
 const saving = shallowRef(false)
@@ -18,8 +26,8 @@ const reading = shallowRef(false)
 const problem = shallowRef('')
 const busy = computed(() => saving.value || reading.value)
 const original = shallowRef('')
-const dirty = computed(() => !!current.value && original.value !== JSON.stringify([plan.value, nonPlan.value]))
-const invalid = computed(() => !!policyError(plan.value) || !!policyError(nonPlan.value))
+const dirty = computed(() => !!current.value && original.value !== JSON.stringify([clientKeyIds.value, plan.value, nonPlan.value]))
+const invalid = computed(() => clientKeyIds.value?.length === 0 || !!policyError(plan.value) || !!policyError(nonPlan.value))
 async function update(save: boolean) {
   if (busy.value)
     return
@@ -29,7 +37,7 @@ async function update(save: boolean) {
       return
     draft = {
       version: current.value.version,
-      models: { plan: plan.value, nonPlan: nonPlan.value },
+      models: { clientKeyIds: clientKeyIds.value, plan: plan.value, nonPlan: nonPlan.value },
     }
     saving.value = true
   }
@@ -40,9 +48,12 @@ async function update(save: boolean) {
   try {
     const snapshot = await settings(draft)
     current.value = snapshot
+    clientKeyIds.value = snapshot.models
+      ? snapshot.models.clientKeyIds
+      : []
     plan.value = snapshot.models?.plan ?? emptyPolicy()
     nonPlan.value = snapshot.models?.nonPlan ?? emptyPolicy()
-    original.value = JSON.stringify([plan.value, nonPlan.value])
+    original.value = JSON.stringify([clientKeyIds.value, plan.value, nonPlan.value])
   }
   catch (err) {
     problem.value = err instanceof Error
@@ -59,14 +70,15 @@ onMounted(() => update(false))
 
 <template>
   <ZConfigProvider :locale="zhHans">
-    <main class="flex min-w-0 flex-col gap-4 font-sans text-z-text" :class="{ 'mx-auto max-w-5xl p-4 md:p-6': preview }">
+    <main class="flex min-w-0 flex-col gap-4 font-sans text-z-text" :class="{ 'mx-auto max-w-6xl p-4 md:p-6': preview }">
       <div v-if="preview" class="flex flex-wrap items-center justify-between gap-2">
         <h1 class="m-0 text-z-xl font-heavy">
           Plan 模式路由
         </h1>
         <span class="rounded-z bg-z-warning-container px-3 py-1.5 text-z-xs text-z-warning-on-container">独立预览 · 模拟数据</span>
       </div>
-      <ZCard header="模型范围" description="范围内沿用客户端请求的模型。超出范围时，按当前模式的设置处理。">
+      <ZSegmented v-model="tab" aria-label="插件页面" :options="tabs" class="self-start" />
+      <ZCard v-show="tab === 'settings'" header="模型范围" description="范围内沿用客户端请求的模型。超出范围时，按当前模式的设置处理。">
         <template #actions>
           <span v-if="current?.models && !dirty" class="inline-flex items-center gap-1 text-z-sm text-z-success-text" role="status"><Check class="size-4" />已应用</span>
           <span v-else-if="dirty" role="status" class="text-z-sm text-z-text-secondary">尚未保存</span>
@@ -82,6 +94,7 @@ onMounted(() => update(false))
           </ZAlert>
           <span v-if="reading" class="text-z-sm text-z-text-secondary" role="status">正在读取模型设置…</span>
           <template v-if="current">
+            <KeyScope v-model="clientKeyIds" :disabled="busy" />
             <div class="grid min-w-0 gap-5 md:grid-cols-2">
               <ModelField v-model="plan" :models="models" :disabled="busy" plan />
               <ModelField v-model="nonPlan" :models="models" :disabled="busy" />
@@ -104,6 +117,7 @@ onMounted(() => update(false))
           </template>
         </div>
       </ZCard>
+      <RequestRecords v-if="tab === 'records'" />
     </main>
   </ZConfigProvider>
 </template>

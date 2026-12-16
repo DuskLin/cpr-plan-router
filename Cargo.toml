@@ -8,12 +8,14 @@ publish = false
 
 [dependencies]
 gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "15a7b256e1865a7b372b3200c061b33f0bab0bf6", features = ["io"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["preserve_order", "arbitrary_precision"] }
 tokio = { version = "1.52.3", features = ["io-std", "macros", "rt", "sync", "time"] }
 url = "2.5.8"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1.52.3", features = ["io-util", "process"] }
 
 [lints.rust]

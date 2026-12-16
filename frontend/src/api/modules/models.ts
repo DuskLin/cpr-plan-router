@@ -5,7 +5,7 @@ export interface Policy {
   allowed: string[]
   outside: { action: 'pass' } | { action: 'fallback', model: string }
 }
-export interface Models { plan: Policy, nonPlan: Policy }
+export interface Models { clientKeyIds: string[] | null, plan: Policy, nonPlan: Policy }
 
 export function emptyPolicy(): Policy {
   return {
@@ -53,9 +53,13 @@ export async function settings(draft?: Snapshot): Promise<Snapshot> {
     return { version: null, models: null }
   if (typeof data.version !== 'number' || !Number.isSafeInteger(data.version) || !isRecord(data.models))
     throw new Error('插件返回的模型设置无效')
+  const ids = data.models.clientKeyIds
+  if (ids !== null && (!Array.isArray(ids) || !ids.length || !ids.every(id => typeof id === 'string' && id.length > 0)))
+    throw new Error('插件返回的 Client Key 范围无效')
   return {
     version: data.version,
     models: {
+      clientKeyIds: ids,
       plan: readPolicy(data.models.plan),
       nonPlan: readPolicy(data.models.nonPlan),
     },
@@ -76,4 +80,12 @@ export async function catalog(accountId: string): Promise<string[]> {
   if (!isRecord(data) || !Array.isArray(data.models) || !data.models.every(id => typeof id === 'string'))
     throw new Error('无法读取模型目录')
   return data.models
+}
+
+export interface ClientKey { id: string, name: string, enabled: boolean }
+export async function keys(): Promise<ClientKey[]> {
+  const data = await request({ method: 'GET', url: 'api/keys' })
+  if (!isRecord(data) || !Array.isArray(data.keys))
+    throw new Error('无法读取 Client Key')
+  return data.keys
 }

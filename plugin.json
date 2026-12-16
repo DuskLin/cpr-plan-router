@@ -3,11 +3,11 @@
   "publisher": "dusklin",
   "name": "plan-router",
   "displayName": "Plan 模式路由",
-  "description": "分别设置 Plan 和非 Plan 的模型范围，范围外可原样放行或回退到指定模型",
+  "description": "按 Client Key 应用 Plan 与非 Plan 模型范围，范围外可放行或回退，并保留最近 30 天的请求记录",
   "version": "0.2.0",
   "license": "Apache-2.0",
   "engines": {
-    "codex-proxy-rs": ">=3.66.0-rc.2, <4.0.0"
+    "codex-proxy-rs": ">=3.65.0, <4.0.0"
   },
   "main": "bin/plan-router",
   "runtime": "trustedProcess",
@@ -29,6 +29,9 @@
       ]
     },
     "management": {
+      "version": 2
+    },
+    "observer": {
       "version": 2
     }
   },
@@ -52,11 +55,26 @@
       "schema": {
         "type": "object",
         "required": [
+          "clientKeyIds",
           "plan",
           "nonPlan"
         ],
         "additionalProperties": false,
         "properties": {
+          "clientKeyIds": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "minItems": 1,
+            "maxItems": 256,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
           "plan": {
             "$ref": "#/$defs/mode"
           },

@@ -1,6 +1,7 @@
-//! 按当前模式检查入口模型，仅在命中范围外回退策略时改写模型。
+//! 按当前模式检查入口模型，仅在命中范围外回退策略时改写模型
 
 mod continuation;
+mod history;
 mod management;
 mod mode;
 mod settings;
@@ -13,6 +14,7 @@ use gateway_plugin_sdk::{
         methods,
     },
 };
+use history::{Decision, History};
 use serde_json::Value;
 use settings::Settings;
 use std::sync::Arc;
@@ -35,14 +37,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = Arc::new(Settings::default());
     let shared = settings.clone();
     let modes = Arc::new(Modes::default());
+    let records = Arc::new(History::new(&hello.instance_id));
+    let shutdown = records.clone();
+    let observed = records.clone();
+    let routing = records.clone();
     let plugin = PluginBuilder::from_json(MANIFEST)?
         .on(methods::STATE_MIGRATE, settings::migrate)?
-        .middleware(move |call: RequestCall| route(call, shared.clone(), modes.clone()))?
+        .on(methods::OBSERVE, move |call| {
+            let records = observed.clone();
+            async move { records.observe(call).await }
+        })?
+        .middleware(move |call: RequestCall| {
+            route(call, shared.clone(), modes.clone(), routing.clone())
+        })?
         .management(management::registration(), move |call| {
-            management::handle(call, settings.clone())
+            management::handle(call, settings.clone(), records.clone())
         })?
         .build()?;
-    session.run(plugin).await?;
+    let result = session.run(plugin).await;
+    shutdown.shutdown().await;
+    result?;
     Ok(())
 }
 
@@ -50,6 +64,7 @@ async fn route(
     mut call: RequestCall,
     settings: Arc<Settings>,
     modes: Arc<Modes>,
+    records: Arc<History>,
 ) -> Result<MiddlewareResponse, PluginFault> {
     let head = &call.request.head;
     if head.operation != "generate"
@@ -61,17 +76,22 @@ async fn route(
         return call.next.run(call.request).await;
     }
     let snapshot = settings.read(&call.host, false).await?;
-    if snapshot.models.is_none() {
+    // 在读取模式、记录续接或改写正文之前先核对宿主认证的 Key ID
+    if !snapshot
+        .models
+        .as_ref()
+        .is_some_and(|m| m.applies_to(&head.client_key_id))
+    {
         return call.next.run(call.request).await;
     }
     let client = head.client_key_id.clone();
     let responses = head.protocol == "openai";
     let protocol = head.protocol.clone();
     let wire = std::mem::take(&mut call.request.body);
-    // 大请求的解析和序列化不阻塞 RPC 会话。范围内及放行请求都沿用原始正文。
+    // 大请求的解析和序列化不阻塞 RPC 会话，范围内及放行请求都沿用原始正文
     let history = modes.clone();
     let owner = client.clone();
-    let (wire, change, plan) = tokio::task::spawn_blocking(move || {
+    let (wire, change, decision) = tokio::task::spawn_blocking(move || {
         let Ok(mut body) = serde_json::from_slice::<Value>(&wire) else {
             return (wire, None, None);
         };
@@ -86,18 +106,30 @@ async fn route(
                 history.previous(&owner, body["previous_response_id"].as_str()?)
             })
             .unwrap_or(false);
-        let target = snapshot
-            .models
-            .as_ref()
-            .and_then(|models| models.fallback(plan, original));
+        let Some(models) = snapshot.models.as_ref() else {
+            return (wire, None, None);
+        };
+        let (action, target) = models.resolve(plan, original);
+        let decision = Decision {
+            plan,
+            action,
+            requested: original.chars().take(256).collect(),
+            routed: target.unwrap_or(original).chars().take(256).collect(),
+            effort: mode::effort(&body, &protocol),
+        };
         let Some(target) = target else {
-            return (wire, None, Some(plan));
+            return (wire, None, Some(decision));
         };
         body["model"] = Value::String(target.to_owned());
-        (Vec::new(), Some(serde_json::to_vec(&body)), Some(plan))
+        (Vec::new(), Some(serde_json::to_vec(&body)), Some(decision))
     })
     .await
     .map_err(|_| fault())?;
+    let plan = decision.map(|d| {
+        let plan = d.plan;
+        records.start(head, d);
+        plan
+    });
     match change {
         Some(new) => call.request.replace_body(new.map_err(|_| fault())?),
         None => call.request.body = wire,

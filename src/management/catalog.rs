@@ -1,8 +1,8 @@
-//! 通过宿主管理 API 读取候选模型 ID，不参与运行时账号选择。
+//! 通过宿主管理 API 读取候选模型 ID，不参与运行时账号选择
 
 use super::ApiError;
 use gateway_plugin_sdk::{
-    call::{data::AccountFactsQuery, middleware::http::Version},
+    call::{data::AccountFactsQuery, host, middleware::http::Version},
     client::{HostClient, HttpBody, HttpFrame, HttpRequest},
 };
 use serde::Serialize;
@@ -107,4 +107,28 @@ pub async fn models(host: &HostClient, account: &str) -> Result<Value, ApiError>
         })
         .collect();
     Ok(json!({"models":ids}))
+}
+
+// Key 目录仅包含 ID、显示名称和启用状态
+pub async fn keys(client: &HostClient) -> Result<Value, ApiError> {
+    let mut cursor = None;
+    let mut keys = Vec::new();
+    loop {
+        let response = client
+            .call(
+                host::KEYS_LIST,
+                json!({"cursor":cursor,"limit":100}),
+                vec![],
+            )
+            .await
+            .map_err(|_| (502, "无法读取 Client Key"))?;
+        let page: host::KeyListResult =
+            serde_json::from_value(response.result).map_err(|_| (502, "Client Key 列表无效"))?;
+        keys.extend(page.keys);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(json!({"keys":keys}))
 }

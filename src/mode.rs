@@ -1,4 +1,4 @@
-//! 按消息顺序读取客户端模式标记，工具结果和助手回复不参与判断。
+//! 按消息顺序读取客户端模式标记，工具结果和助手回复不参与判断
 
 use serde_json::Value;
 
@@ -22,7 +22,7 @@ fn inspect(text: &str, instruction: bool, mode: &mut Option<bool>) {
         if line.is_empty() {
             continue;
         }
-        // 只对指令的开头做大小写归一，普通长文本无需复制。
+        // 只对指令的开头做大小写归一，普通长文本无需复制
         let prefix = line[..line.floor_char_boundary(192.min(line.len()))].to_ascii_lowercase();
         if instruction {
             if next_heading {
@@ -81,4 +81,34 @@ pub fn detect(body: &Value, protocol: &str) -> Option<bool> {
         }
     }
     mode
+}
+
+// 只提取已知档位用于记录，避免把用户提交的任意字段写入历史
+pub fn effort(body: &Value, protocol: &str) -> Option<String> {
+    let value = match protocol {
+        "openai" => body["input"]
+            .as_array()
+            .and_then(|input| {
+                input.iter().rev().find(|item| {
+                    item["type"] == "configuration_update"
+                        && item["reasoning"]["effort"].is_string()
+                })
+            })
+            .map_or(
+                &body["reasoning"]["effort"],
+                |item| &item["reasoning"]["effort"],
+            ),
+        "chat_completions" => &body["reasoning_effort"],
+        "anthropic" => &body["output_config"]["effort"],
+        _ => return None,
+    };
+    value
+        .as_str()
+        .filter(|s| {
+            matches!(
+                *s,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+            )
+        })
+        .map(str::to_owned)
 }
