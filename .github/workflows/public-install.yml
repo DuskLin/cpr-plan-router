@@ -1,0 +1,43 @@
+name: Verify public installation
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+# 仅通过公开 API 验收稳定版，不检出代码、不使用下载凭据、不执行下载的程序。
+permissions: {}
+
+jobs:
+  verify:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Resolve latest, select by tag and validate the three packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY,,}/releases"
+          fetch() {
+            curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 \
+              -H "Accept: $1" "$api/$2"
+          }
+          fetch application/vnd.github+json latest > latest.json
+          tag=$(jq -er 'select(.draft == false and .prerelease == false) | .tag_name' latest.json)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fetch application/vnd.github+json "tags/$tag" > release.json
+          test "$(jq -er .id release.json)" = "$(jq -er .id latest.json)"
+          echo "Public stable release $tag"
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            file="dusklin.plan-router-${tag#v}-$target.tar.gz"
+            asset=$(jq -ce --arg file "$file" '.assets[] | select(.name == $file)' release.json)
+            id=$(jq -er .id <<< "$asset")
+            digest=$(jq -er .digest <<< "$asset")
+            [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            fetch application/octet-stream "assets/$id" > "$file"
+            echo "${digest#sha256:}  $file" | sha256sum -c -
+            tar -xOzf "$file" plugin.json | jq -e --arg version "${tag#v}" \
+              '.name == "plan-router" and .version == $version and .package.protocolVersion == 7'
+          done

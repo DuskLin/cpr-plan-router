@@ -1,0 +1,74 @@
+{
+  "manifestVersion": 2,
+  "publisher": "dusklin",
+  "name": "plan-router",
+  "displayName": "Plan 模式路由",
+  "description": "为 Plan 和非 Plan 请求分别指定一个模型，保留客户端的推理设置",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "engines": {
+    "codex-proxy-rs": ">=3.66.0-rc.2, <4.0.0"
+  },
+  "main": "bin/plan-router",
+  "runtime": "trustedProcess",
+  "contributes": {
+    "middleware": {
+      "version": 6,
+      "stages": [
+        "request"
+      ],
+      "inputFormats": [
+        "openai",
+        "chat_completions",
+        "anthropic"
+      ],
+      "outputFormats": [
+        "openai",
+        "chat_completions",
+        "anthropic"
+      ]
+    },
+    "management": {
+      "version": 2
+    }
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "resources": {
+    "web/index.html": "text/html",
+    "web/app.js": "text/javascript",
+    "web/app.css": "text/css"
+  },
+  "state": [
+    {
+      "namespace": "models",
+      "schemaVersion": 1,
+      "maximumRecords": 1,
+      "maximumBytes": 4096,
+      "maximumValueBytes": 4096,
+      "schema": {
+        "type": "object",
+        "required": [
+          "plan",
+          "nonPlan"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "plan": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "nonPlan": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
+      }
+    }
+  ]
+}
