@@ -63,6 +63,8 @@ function previewRecords(filter: RecordQuery) {
     items: rows.slice((page - 1) * pageSize, page * pageSize),
     page,
     total: rows.length,
+    planCount: rows.filter(row => row.decision.plan).length,
+    convertedCount: rows.filter(row => row.decision.action === 'fallback').length,
     missedUpdates: 0,
   }
 }

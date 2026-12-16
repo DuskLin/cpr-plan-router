@@ -13,6 +13,7 @@ import { useCatalog } from './composables/useCatalog'
 defineProps<{ preview: boolean }>()
 const { models, options, selected, loading, warning } = useCatalog()
 const tab = shallowRef('settings')
+const refreshInterval = shallowRef('5')
 const tabs = [
   { label: '路由设置', value: 'settings', icon: Settings2 },
   { label: '请求记录', value: 'records', icon: List },
@@ -117,7 +118,7 @@ onMounted(() => update(false))
           </template>
         </div>
       </ZCard>
-      <RequestRecords v-if="tab === 'records'" />
+      <RequestRecords v-if="tab === 'records'" v-model:refresh-interval="refreshInterval" />
     </main>
   </ZConfigProvider>
 </template>

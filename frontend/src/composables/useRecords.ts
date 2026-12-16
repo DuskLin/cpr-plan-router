@@ -1,10 +1,12 @@
+// @env browser
+import type { Ref } from 'vue'
 import type { ClientKey } from '@/api/modules/models'
-import type { RequestRow } from '@/api/modules/records'
+import type { RecordStats, RequestRow } from '@/api/modules/records'
 import { computed, onMounted, onUnmounted, shallowRef, watch } from 'vue'
 import { keys } from '@/api/modules/models'
 import { records } from '@/api/modules/records'
 
-export function useRecords() {
+export function useRecords(interval: Ref<string>) {
   const mode = shallowRef('all')
   const client = shallowRef<string>()
   const search = shallowRef('')
@@ -15,17 +17,33 @@ export function useRecords() {
   const missed = shallowRef(0)
   const page = shallowRef(1)
   const size = shallowRef(10)
-  const total = shallowRef(0)
+  const stats = shallowRef<RecordStats>()
+  const total = computed(() => stats.value?.inbound ?? 0)
   const loading = shallowRef(false)
+  const polling = shallowRef(false)
   const error = shallowRef('')
   const keyError = shallowRef(false)
   let revision = 0
-  let timer: ReturnType<typeof setTimeout> | undefined
-  async function load(target = page.value) {
-    clearTimeout(timer)
+  let searchTimer: ReturnType<typeof setTimeout> | undefined
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
+
+  // 每次查询结束后重新计时，慢查询和搜索输入期间不启动下一轮
+  function schedule() {
+    clearTimeout(refreshTimer)
+    if (document.hidden || !Number(interval.value) || loading.value || polling.value || searchTimer !== undefined)
+      return
+    refreshTimer = setTimeout(load, Number(interval.value) * 1000, page.value, true)
+  }
+
+  async function load(target = page.value, background = false) {
+    clearTimeout(refreshTimer)
+    clearTimeout(searchTimer)
+    searchTimer = undefined
     const current = ++revision
-    loading.value = true
-    error.value = ''
+    loading.value = !background
+    polling.value = background
+    if (!background)
+      error.value = ''
     try {
       const result = await records({
         page: target,
@@ -38,8 +56,9 @@ export function useRecords() {
       })
       if (current !== revision)
         return
+      error.value = ''
       items.value = result.items
-      total.value = result.total
+      stats.value = result.stats
       page.value = result.page
       missed.value = result.missedUpdates
     }
@@ -50,11 +69,14 @@ export function useRecords() {
         ? e.message
         : '请求记录加载失败，请重试'
       items.value = []
-      total.value = 0
+      stats.value = undefined
     }
     finally {
-      if (current === revision)
+      if (current === revision) {
         loading.value = false
+        polling.value = false
+        schedule()
+      }
     }
   }
   async function refresh() {
@@ -65,16 +87,23 @@ export function useRecords() {
     }
     catch { keyError.value = true }
   }
+  watch(interval, schedule)
   watch([mode, client, size], () => load(1))
   watch(search, () => {
     ++revision
-    clearTimeout(timer)
-    timer = setTimeout(load, 300, 1)
+    clearTimeout(refreshTimer)
+    clearTimeout(searchTimer)
+    searchTimer = setTimeout(load, 300, 1)
   })
-  onMounted(refresh)
+  onMounted(() => {
+    document.addEventListener('visibilitychange', schedule)
+    void refresh()
+  })
   onUnmounted(() => {
     ++revision
-    clearTimeout(timer)
+    document.removeEventListener('visibilitychange', schedule)
+    clearTimeout(searchTimer)
+    clearTimeout(refreshTimer)
   })
   return {
     mode,
@@ -86,8 +115,10 @@ export function useRecords() {
     page,
     size,
     total,
+    stats,
     missed,
     loading,
+    polling,
     error,
     keyError,
     load,

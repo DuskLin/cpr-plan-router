@@ -4,7 +4,7 @@
   "name": "plan-router",
   "displayName": "Plan 模式路由",
   "description": "按 Client Key 应用 Plan 与非 Plan 模型范围，范围外可放行或回退，并保留最近 30 天的请求记录",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "Apache-2.0",
   "engines": {
     "codex-proxy-rs": ">=3.65.0, <4.0.0"

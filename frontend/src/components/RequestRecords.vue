@@ -2,10 +2,45 @@
 import type { TableColumn } from '@codex-proxy/ui'
 import type { RequestRow } from '@/api/modules/records'
 import { ZAlert, ZButton, ZCard, ZInput, ZPagination, ZSegmented, ZSelect, ZTable, ZTag } from '@codex-proxy/ui'
-import { CornerDownRight, RefreshCw, Search } from '@lucide/vue'
+import { Activity, ArrowRightLeft, ClipboardList, CornerDownRight, Play, RefreshCw, Search } from '@lucide/vue'
 import { useRecords } from '@/composables/useRecords'
 
-const { mode, client, search, options, names, items, page, size, total, missed, loading, error, keyError, load, refresh } = useRecords()
+const refreshInterval = defineModel<string>('refreshInterval', { required: true })
+const intervals = [
+  { label: '每 5 秒', value: '5' },
+  { label: '每 15 秒', value: '15' },
+  { label: '每 30 秒', value: '30' },
+  { label: '每 1 分钟', value: '60' },
+  { label: '每 5 分钟', value: '300' },
+  { label: '关闭自动刷新', value: '0' },
+]
+const { mode, client, search, options, names, items, page, size, total, stats, missed, loading, polling, error, keyError, load, refresh } = useRecords(refreshInterval)
+const metrics = [
+  {
+    key: 'inbound',
+    label: '入站请求数',
+    icon: Activity,
+    tone: 'bg-z-blue-container text-z-blue-on-container',
+  },
+  {
+    key: 'plan',
+    label: 'Plan 请求数',
+    icon: ClipboardList,
+    tone: 'bg-z-purple-container text-z-purple-on-container',
+  },
+  {
+    key: 'nonPlan',
+    label: '非 Plan 请求数',
+    icon: Play,
+    tone: 'bg-z-cyan-container text-z-cyan-on-container',
+  },
+  {
+    key: 'converted',
+    label: '转换请求数',
+    icon: ArrowRightLeft,
+    tone: 'bg-z-orange-container text-z-orange-on-container',
+  },
+] as const
 const modes = [
   { label: '全部', value: 'all' },
   { label: 'Plan', value: 'plan' },
@@ -106,11 +141,27 @@ function latency(ms?: number | null) {
 </script>
 
 <template>
-  <ZCard header="请求记录" description="最近 30 天 · 仅记录进入插件规则范围的请求">
+  <section aria-label="请求统计" :aria-busy="loading" class="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-4">
+    <ZCard v-for="metric in metrics" :key="metric.key" as="article" padding="compact" class="min-w-0">
+      <div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+        <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-z" :class="metric.tone">
+          <component :is="metric.icon" class="size-4.5" aria-hidden="true" />
+        </span>
+        <div class="min-w-0">
+          <span class="block text-z-sm font-emphasis text-z-text-secondary">{{ metric.label }}</span>
+          <strong class="mt-1 block break-all font-mono text-xl leading-tight font-heavy text-z-text tabular-nums lg:text-2xl">{{ stats?.[metric.key].toLocaleString('zh-CN') ?? '—' }}</strong>
+        </div>
+      </div>
+    </ZCard>
+  </section>
+  <ZCard header="请求记录" description="最近 30 天 · 按当前筛选条件统计，转换仅计模型回退">
     <template #actions>
-      <ZButton :icon="RefreshCw" :loading="loading" size="small" @click="refresh">
-        刷新
-      </ZButton>
+      <div class="flex items-center gap-2">
+        <ZButton :icon="RefreshCw" :loading="loading || polling" size="small" @click="refresh">
+          刷新
+        </ZButton>
+        <ZSelect v-model="refreshInterval" size="small" aria-label="自动刷新间隔" class="w-32" :options="intervals" />
+      </div>
     </template>
     <div class="grid min-w-0 gap-4">
       <div class="flex min-w-0 flex-wrap items-center gap-2.5">

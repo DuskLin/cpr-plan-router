@@ -919,6 +919,24 @@ async fn history_joins_by_request_and_key_redacts_content_and_survives_restart()
     p.completed("normal", "dev", false).await;
     p.completed("plan-req", "dev", true).await;
     p.completed("plan-req", "dev", false).await;
+    // 一页只显示一行，统计覆盖全部命中项，范围外 Key 与上游另行改名不计为转换
+    for (plan, total, plans, converted) in [
+        (None, 2, 1, 1),
+        (Some(true), 1, 1, 1),
+        (Some(false), 1, 0, 0),
+    ] {
+        let result = p.list(json!({"page":1, "pageSize":1, "plan":plan})).await;
+        assert_eq!(result["items"].as_array().unwrap().len(), 1);
+        assert_eq!(result["total"], total);
+        assert_eq!(result["planCount"], plans);
+        assert_eq!(result["convertedCount"], converted);
+    }
+    let empty = p
+        .list(json!({"page":1,"pageSize":10,"search":"missing"}))
+        .await;
+    for key in ["total", "planCount", "convertedCount"] {
+        assert_eq!(empty[key], 0);
+    }
     let rows = p.records().await;
     assert_eq!(rows.as_array().unwrap().len(), 2);
     assert!(!rows.to_string().contains("PRIVATE_TASK"));
@@ -978,6 +996,8 @@ async fn sqlite_keeps_more_than_200_rows_and_pages_filtered_results() {
         .list(json!({"page":3,"pageSize":100,"plan":false,"search":"WoRk"}))
         .await;
     assert_eq!(results["total"], 204);
+    assert_eq!(results["planCount"], 0);
+    assert_eq!(results["convertedCount"], 0);
     assert_eq!(results["missedUpdates"], 0);
     assert_eq!(results["items"].as_array().unwrap().len(), 4);
     assert_eq!(results["items"][3]["id"], "id-000");
@@ -1025,7 +1045,11 @@ async fn sqlite_filters_expired_rows_immediately_and_deletes_on_reopen() {
     assert_eq!(p.records().await.as_array().unwrap().len(), 2);
     let db = p.db();
     db.execute("UPDATE requests SET started_at=started_at-(CASE id WHEN 'keep' THEN 29 ELSE 31 END)*86400000",[]).unwrap();
-    let retained = p.records().await;
+    let recent = p.list(json!({"page":1,"pageSize":20})).await;
+    assert_eq!(recent["total"], 1);
+    assert_eq!(recent["planCount"], 0);
+    assert_eq!(recent["convertedCount"], 0);
+    let retained = recent["items"].clone();
     assert_eq!(retained.as_array().unwrap().len(), 1);
     assert_eq!(retained[0]["id"], "keep");
     let mut restarted = Peer::at(p.root.clone(), "test").await;

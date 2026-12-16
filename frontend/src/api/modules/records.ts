@@ -31,16 +31,29 @@ export interface RequestRow {
   } | null
 }
 
+export interface RecordStats {
+  inbound: number
+  plan: number
+  nonPlan: number
+  converted: number
+}
+
 export async function records(data: RecordQuery) {
   const result = await request({ method: 'POST', url: 'api/records', data })
   if (!isRecord(result) || !Array.isArray(result.items)
     || typeof result.total !== 'number' || typeof result.page !== 'number' || typeof result.missedUpdates !== 'number'
+    || typeof result.planCount !== 'number' || typeof result.convertedCount !== 'number'
     || !result.items.every(row => isRecord(row) && isRecord(row.decision) && (row.outcome === null || isRecord(row.outcome)))) {
     throw new Error('无法读取请求记录')
   }
   return {
     items: result.items as RequestRow[],
-    total: result.total,
+    stats: {
+      inbound: result.total,
+      plan: result.planCount,
+      nonPlan: result.total - result.planCount,
+      converted: result.convertedCount,
+    } satisfies RecordStats,
     page: result.page,
     missedUpdates: result.missedUpdates,
   }

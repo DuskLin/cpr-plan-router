@@ -133,9 +133,14 @@ fn list(db: &mut Connection, query: Query) -> Result<Value, ()> {
         );
         args.extend([&search as &dyn ToSql; 4]);
     }
-    let total: i64 = tx
-        .query_row(&format!("SELECT COUNT(*){filter}"), args.as_slice(), |r| {
-            r.get(0)
+    // 统计与列表共用筛选条件及读事务，只有插件实际回退的请求计为转换
+    let counts = format!(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE plan = 1),
+         COUNT(*) FILTER (WHERE json_extract(decision, '$.action') = 'fallback'){filter}"
+    );
+    let (total, plan, converted): (i64, i64, i64) = tx
+        .query_row(&counts, args.as_slice(), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })
         .map_err(|_| ())?;
     let size = i64::from(query.page_size);
@@ -166,7 +171,13 @@ fn list(db: &mut Connection, query: Query) -> Result<Value, ()> {
                 .map_err(|_| ())?,
         });
     }
-    Ok(json!({"items":items,"total":total,"page":page}))
+    Ok(json!({
+        "items": items,
+        "page": page,
+        "total": total,
+        "planCount": plan,
+        "convertedCount": converted,
+    }))
 }
 
 pub(super) fn run(rx: Receiver<Job>, instance: &str, dropped: &AtomicU64) {
