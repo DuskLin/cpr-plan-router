@@ -1,4 +1,4 @@
-//! 只在 CPR 选取上游前切换请求模型。
+//! 按当前模式检查入口模型，仅在命中范围外回退策略时改写模型。
 
 mod continuation;
 mod management;
@@ -10,6 +10,7 @@ use gateway_plugin_sdk::{
     ErrorCode, Manifest, PluginFault,
     client::{
         MiddlewareResponse, PluginBuilder, PluginSession, RequestCall, SessionConfig, SessionError,
+        methods,
     },
 };
 use serde_json::Value;
@@ -35,6 +36,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shared = settings.clone();
     let modes = Arc::new(Modes::default());
     let plugin = PluginBuilder::from_json(MANIFEST)?
+        .on(methods::STATE_MIGRATE, settings::migrate)?
         .middleware(move |call: RequestCall| route(call, shared.clone(), modes.clone()))?
         .management(management::registration(), move |call| {
             management::handle(call, settings.clone())
@@ -59,14 +61,14 @@ async fn route(
         return call.next.run(call.request).await;
     }
     let snapshot = settings.read(&call.host, false).await?;
-    let Some(models) = snapshot.models.clone() else {
+    if snapshot.models.is_none() {
         return call.next.run(call.request).await;
-    };
+    }
     let client = head.client_key_id.clone();
     let responses = head.protocol == "openai";
     let protocol = head.protocol.clone();
     let wire = std::mem::take(&mut call.request.body);
-    // 大请求的解析和序列化不阻塞 RPC 会话。相同模型直接沿用原始正文。
+    // 大请求的解析和序列化不阻塞 RPC 会话。范围内及放行请求都沿用原始正文。
     let history = modes.clone();
     let owner = client.clone();
     let (wire, change, plan) = tokio::task::spawn_blocking(move || {
@@ -84,12 +86,15 @@ async fn route(
                 history.previous(&owner, body["previous_response_id"].as_str()?)
             })
             .unwrap_or(false);
-        let target = if plan { &models.plan } else { &models.non_plan };
-        if original == target {
+        let target = snapshot
+            .models
+            .as_ref()
+            .and_then(|models| models.fallback(plan, original));
+        let Some(target) = target else {
             return (wire, None, Some(plan));
-        }
-        body["model"] = Value::String(target.clone());
-        (wire, Some(serde_json::to_vec(&body)), Some(plan))
+        };
+        body["model"] = Value::String(target.to_owned());
+        (Vec::new(), Some(serde_json::to_vec(&body)), Some(plan))
     })
     .await
     .map_err(|_| fault())?;

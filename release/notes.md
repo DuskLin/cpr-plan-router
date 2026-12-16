@@ -1,12 +1,17 @@
-## Plan 模式路由
+## Plan 和非 Plan 可分别多选模型
 
-为 Plan 和非 Plan 分别指定一个模型。插件根据客户端的模式标记切换请求模型，保留客户端思考强度和其他参数，无需额外的判断服务或密钥。
+- 当前模式范围内的模型原样转发。两个模式可以选择相同的模型。
+- 超出范围时，可以独立选择「原样放行」或「回退到指定模型」。回退目标从当前模式的允许列表中选择。
+- 仅在请求发出前按需替换模型 ID，保留客户端思考强度和其他请求参数。
 
-在 CPR「插件管理 → 安装插件 → GitHub」填写 `DuskLin/cpr-plan-router`，版本可留空或填 `v0.1.0`，下载认证选「无需认证」。选用网关服务器对应的 `.tar.gz`，核对 SHA-256 和完整信任。
+例如 Plan 允许 A、B，超出范围回退到 B，非 Plan 原样放行。客户端请求 C 时，Plan 使用 B，非 Plan 继续使用 C。
 
-- 支持 Linux x86_64 GNU、Linux ARM64 GNU 和 macOS Apple Silicon。宿主范围为 `>=3.66.0-rc.2, <4.0.0`。
-- 首次保存前原样转发。需要限制入口模型或 Client Key 时先设置 CPR 的 request 范围，留空表示全部。
-- 独立插件不会自动停用其他路由插件。请先避免多个插件同时改写同一请求。
-- 打开「Plan 模式路由」，选择两个不同模型，保存即可。没有明确模式标记和可继承的续接记录时使用非 Plan 模型。
+## 安装和升级
 
-[完整说明及页面截图](https://github.com/DuskLin/cpr-plan-router/blob/v0.1.0/README.md)
+在 CPR「插件管理 → 安装插件 → GitHub」填写 `DuskLin/cpr-plan-router`，版本留空或填 `v0.2.0`，下载认证选「无需认证」。按网关平台选择对应的 Linux x86_64、Linux ARM64 或 macOS Apple Silicon 包。宿主版本范围为 `>=3.66.0-rc.2, <4.0.0`。
+
+新装默认放行。请在「Plan 模式路由」配置两种模式。只有匹配 CPR 高级设置中 request 绑定范围的请求才会进入插件。
+
+从 v0.1.0 升级时，原固定模型会转换为各自的单项允许列表和回退目标。本次更新将私有状态升级到 v2。[v0.1.0](https://github.com/DuskLin/cpr-plan-router/releases/tag/v0.1.0) 仍可下载，旧版无法直接读取新状态，请在升级前备份。
+
+[完整说明和页面截图](https://github.com/DuskLin/cpr-plan-router/blob/v0.2.0/README.md)

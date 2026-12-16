@@ -105,6 +105,7 @@ impl Peer {
         let method = match stage {
             Stage::Registration => "plugin.register",
             Stage::Management => "management.handle",
+            Stage::Configuration => "plugin.state.migrate",
             _ => "middleware.handle",
         };
         self.send(
@@ -289,7 +290,8 @@ async fn stream_keeps_frame_bytes_and_binds_websocket_continuation() {
 }
 
 fn draft(plan: &str, non_plan: &str, version: Option<u64>) -> Value {
-    json!({"version":version,"models":{"plan":plan,"nonPlan":non_plan}})
+    let fixed = |id: &str| json!({"allowed":[id],"outside":{"action":"fallback","model":id}});
+    json!({"version":version,"models":{"plan":fixed(plan),"nonPlan":fixed(non_plan)}})
 }
 impl Peer {
     async fn save(&mut self, models: Value, version: u64) {
@@ -300,7 +302,7 @@ impl Peer {
         assert_eq!(params["key"], "targets");
         assert_eq!(params["expected_version"], models["version"]);
         assert_eq!(params["value"], models["models"]);
-        self.state = Some(json!({"schema_version":1,"version":version,"value":params["value"]}));
+        self.state = Some(json!({"schema_version":2,"version":version,"value":params["value"]}));
         self.reply(id, json!({"version":version}), vec![]).await;
         let saved = self.result(200).await;
         assert_eq!(saved["version"], version);
@@ -403,15 +405,25 @@ async fn unchanged_model_and_non_generation_preserve_original_bytes() {
 #[tokio::test]
 async fn invalid_models_do_not_overwrite_and_conflicts_reload() {
     let mut p = configured().await;
-    for mut bad in [
-        draft("same", "same", Some(1)),
+    let mut extra = draft("A", "B", Some(1));
+    extra["extra"] = json!(true);
+    let invalid = |policy: Value| {
+        let mut v = draft("A", "B", Some(1));
+        v["models"]["plan"] = policy;
+        v
+    };
+    for bad in [
+        extra,
         draft("", "B", Some(1)),
         draft("A", " B", Some(1)),
-        draft("A", "B", Some(1)),
+        invalid(json!({"allowed":["A","A"],"outside":{"action":"pass"}})),
+        invalid(json!({"allowed":["A"],"outside":{"action":"fallback","model":"B"}})),
+        invalid(json!({"allowed":["A"],"outside":{"action":"fallback"}})),
+        invalid(json!({"allowed":[],"outside":{"action":"fallback","model":"A"}})),
+        invalid(json!({"allowed":["A"],"outside":{"action":"pass","model":"A"}})),
+        invalid(json!({"allowed":["A"],"outside":{"action":"unknown"}})),
+        invalid(json!({"allowed":["A"]})),
     ] {
-        if bad["models"]["nonPlan"] == "B" && bad["models"]["plan"] == "A" {
-            bad["extra"] = json!(true);
-        }
         p.admin("api/settings", Some(bad)).await;
         p.result(400).await;
     }
@@ -484,4 +496,110 @@ async fn downstream_error_is_not_replayed_and_cancel_releases_call() {
     assert!(matches!(p.recv().await.message,Message::Cancelled{id:reply} if reply==id));
     p.routed(json!({"model":"entry","input":"again"}), "openai", "worker")
         .await;
+}
+
+#[tokio::test]
+async fn scope_and_fallback_are_evaluated_separately_in_each_mode() {
+    let mut p = Peer::start().await;
+    let mut rules = json!({"version":null,"models":{
+        "plan":{"allowed":["A","B","shared"],"outside":{"action":"fallback","model":"B"}},
+        "nonPlan":{"allowed":["D","E","shared"],"outside":{"action":"pass"}}
+    }});
+    p.save(rules.clone(), 1).await;
+    for (marker, id) in [
+        (PLAN, "A"),
+        (PLAN, "B"),
+        (PLAN, "shared"),
+        (DEFAULT, "D"),
+        (DEFAULT, "shared"),
+        (DEFAULT, "A"),
+        (DEFAULT, "unknown"),
+    ] {
+        p.request(
+            json!({"model":id,"instructions":marker,"input":"test","reasoning":{"effort":"low"}}),
+            "openai",
+        )
+        .await;
+        p.preserved().await;
+    }
+    for outside in ["D", "unknown", "a"] {
+        p.routed(json!({"model":outside,"instructions":PLAN,"input":"test","reasoning":{"effort":"medium"}}),"openai","B").await;
+    }
+    rules["version"] = json!(1);
+    rules["models"]["plan"]["outside"] = json!({"action":"pass"});
+    rules["models"]["nonPlan"]["outside"] = json!({"action":"fallback","model":"E"});
+    p.save(rules.clone(), 2).await;
+    let mut replacement = Peer::start().await;
+    replacement.state = p.state;
+    replacement.admin("api/settings", None).await;
+    rules["version"] = json!(2);
+    assert_eq!(replacement.result(200).await, rules);
+    replacement
+        .request(
+            json!({"model":"D","instructions":PLAN,"input":"test"}),
+            "openai",
+        )
+        .await;
+    replacement.preserved().await;
+    replacement.routed(json!({"model":"A","messages":[{"role":"user","content":"test"}],"reasoning_effort":"low"}),"chat_completions","E").await;
+    replacement.request(json!({"model":"D","messages":[{"role":"user","content":"test"}],"thinking":{"type":"disabled"}}),"anthropic").await;
+    replacement.preserved().await;
+}
+
+#[tokio::test]
+async fn policies_can_overlap_or_leave_one_mode_unrestricted() {
+    let mut p = Peer::start().await;
+    p.save(draft("same", "same", None), 1).await;
+    let mut settings = draft("A", "B", Some(1));
+    settings["models"]["nonPlan"] = json!({"allowed":[],"outside":{"action":"pass"}});
+    p.save(settings, 2).await;
+    p.request(json!({"model":"Z","input":"test"}), "openai")
+        .await;
+    p.preserved().await;
+    p.routed(
+        json!({"model":"Z","instructions":PLAN,"input":"test"}),
+        "openai",
+        "A",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn migrate_fixed_settings_preserves_routing_and_rejects_broken_values() {
+    let mut p = Peer::start().await;
+    let mut batch = json!({"namespace":"models","from_schema_version":1,"to_schema_version":2,
+        "records":[{"key":"targets","version":7,"value":{"plan":"A","nonPlan":"B"}}]});
+    p.call(
+        Stage::Configuration,
+        json!({}),
+        batch.to_string().into_bytes(),
+    )
+    .await;
+    let frame = p.recv().await;
+    assert!(matches!(frame.message,Message::Result{result,..} if result==json!({})));
+    let changes: Value = serde_json::from_slice(&frame.payload).unwrap();
+    let expected = draft("A", "B", Some(8));
+    assert_eq!(
+        changes,
+        json!({"changes":[{"key":"targets","action":"replace","value":expected["models"]}]})
+    );
+    p.state = Some(json!({"schema_version":2,"version":8,"value":changes["changes"][0]["value"]}));
+    p.admin("api/settings", None).await;
+    assert_eq!(p.result(200).await, expected);
+    p.routed(
+        json!({"model":"B","instructions":PLAN,"input":"test"}),
+        "openai",
+        "A",
+    )
+    .await;
+    p.routed(json!({"model":"A","input":"test"}), "openai", "B")
+        .await;
+    batch["records"][0]["value"]["plan"] = json!("");
+    p.call(
+        Stage::Configuration,
+        json!({}),
+        batch.to_string().into_bytes(),
+    )
+    .await;
+    assert!(matches!(p.recv().await.message, Message::Error { .. }));
 }

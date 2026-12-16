@@ -12,7 +12,7 @@ export function installPreviewHost() {
       ? 'dark'
       : 'light',
   }))
-  let snapshot: Snapshot = JSON.parse(sessionStorage.getItem('preview-targets') ?? 'null') ?? { version: null, models: null }
+  let snapshot: Snapshot = JSON.parse(sessionStorage.getItem('preview-policies') ?? 'null') ?? { version: null, models: null }
   const host: PluginHost = {
     version: 2,
     async request({ method, path, body }) {
@@ -29,7 +29,13 @@ export function installPreviewHost() {
       }
       if (path === 'api/catalog') {
         result = {
-          models: ['atlas-pro', 'atlas-small', 'swift-code'],
+          models: [
+            'atlas-pro',
+            'atlas-max',
+            'swift-code',
+            'swift-mini',
+            'nova-code',
+          ],
         }
       }
       if (path === 'api/settings' && method === 'POST') {
@@ -42,7 +48,7 @@ export function installPreviewHost() {
         }
         else {
           snapshot = { ...next, version: (snapshot.version ?? 0) + 1 }
-          sessionStorage.setItem('preview-targets', JSON.stringify(snapshot))
+          sessionStorage.setItem('preview-policies', JSON.stringify(snapshot))
           result = snapshot
         }
       }

@@ -48,7 +48,7 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "routing".into(),
             title: "Plan 模式路由".into(),
-            description: Some("分别指定 Plan 和非 Plan 使用的模型".into()),
+            description: Some("分别设置 Plan 和非 Plan 的模型范围及范围外处理方式".into()),
             entry: "web/index.html".into(),
             icon: None,
         }],
@@ -66,6 +66,7 @@ struct Selection {
 fn state_error(error: PluginFault) -> ApiError {
     match error.code {
         ErrorCode::Conflict => (409, "其他页面已更改模型，请重新加载后再保存"),
+        ErrorCode::Capacity => (400, "模型设置过大，请减少所选模型"),
         _ => (502, "无法确认路由设置，请重新加载"),
     }
 }
@@ -90,7 +91,7 @@ pub async fn handle(
 async fn route(call: TypedCall<ManagementRequest>, settings: &Settings) -> Result<Value, ApiError> {
     let request = &call.request;
     if !request.query.is_empty()
-        || call.payload.len() > 8192
+        || call.payload.len() > 256 * 1024
         || (request.method == "GET" && !call.payload.is_empty())
     {
         return Err((400, "管理请求格式无效或超出大小限制"));
@@ -108,7 +109,7 @@ async fn route(call: TypedCall<ManagementRequest>, settings: &Settings) -> Resul
             } else {
                 let draft: Snapshot =
                     serde_json::from_slice(&call.payload).map_err(|_| (400, "模型设置格式无效"))?;
-                let models = draft.models.ok_or((400, "请选择两种模式的模型"))?;
+                let models = draft.models.ok_or((400, "请设置两种模式的模型范围"))?;
                 models.validate().map_err(|msg| (400, msg))?;
                 settings.save(&call.host, models, draft.version).await
             }

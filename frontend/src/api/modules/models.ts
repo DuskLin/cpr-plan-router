@@ -1,7 +1,43 @@
 import { isRecord } from '@/utils/guards'
 import request from '../request'
 
-export interface Models { plan: string, nonPlan: string }
+export interface Policy {
+  allowed: string[]
+  outside: { action: 'pass' } | { action: 'fallback', model: string }
+}
+export interface Models { plan: Policy, nonPlan: Policy }
+
+export function emptyPolicy(): Policy {
+  return {
+    allowed: [],
+    outside: { action: 'pass' },
+  }
+}
+export function policyError(value: Policy) {
+  if (value.allowed.length > 256)
+    return '最多选择 256 个模型'
+  if (value.outside.action === 'fallback' && !value.allowed.includes(value.outside.model)) {
+    return value.allowed.length ? '请从已选范围中选择回退模型' : '请先选择模型范围，或改为原样放行'
+  }
+  return ''
+}
+function readPolicy(raw: unknown): Policy {
+  if (!isRecord(raw) || !Array.isArray(raw.allowed) || !raw.allowed.every(id => typeof id === 'string' && id.length > 0) || !isRecord(raw.outside))
+    throw new Error('插件返回的模型范围无效')
+  if (raw.outside.action === 'pass') {
+    return {
+      allowed: raw.allowed,
+      outside: { action: 'pass' },
+    }
+  }
+  if (raw.outside.action === 'fallback' && typeof raw.outside.model === 'string' && raw.allowed.includes(raw.outside.model)) {
+    return {
+      allowed: raw.allowed,
+      outside: { action: 'fallback', model: raw.outside.model },
+    }
+  }
+  throw new Error('插件返回的范围外处理方式无效')
+}
 export interface Snapshot { version: number | null, models: Models | null }
 export interface Account { id: string, name: string, provider: string }
 
@@ -15,11 +51,14 @@ export async function settings(draft?: Snapshot): Promise<Snapshot> {
     throw new Error('无法读取当前模型设置')
   if (data.version === null && data.models === null)
     return { version: null, models: null }
-  if (typeof data.version !== 'number' || !Number.isSafeInteger(data.version) || !isRecord(data.models) || typeof data.models.plan !== 'string' || typeof data.models.nonPlan !== 'string')
+  if (typeof data.version !== 'number' || !Number.isSafeInteger(data.version) || !isRecord(data.models))
     throw new Error('插件返回的模型设置无效')
   return {
     version: data.version,
-    models: { plan: data.models.plan, nonPlan: data.models.nonPlan },
+    models: {
+      plan: readPolicy(data.models.plan),
+      nonPlan: readPolicy(data.models.nonPlan),
+    },
   }
 }
 export async function accounts(): Promise<Account[]> {

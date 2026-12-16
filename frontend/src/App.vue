@@ -4,33 +4,28 @@ import { ZAlert, ZButton, ZCard, ZConfigProvider, ZSelect } from '@codex-proxy/u
 import { zhHans } from '@codex-proxy/ui/locale'
 import { Check, Save } from '@lucide/vue'
 import { computed, onMounted, shallowRef } from 'vue'
-import { settings } from './api/modules/models'
+import { emptyPolicy, policyError, settings } from './api/modules/models'
 import ModelField from './components/ModelField.vue'
 import { useCatalog } from './composables/useCatalog'
 
 defineProps<{ preview: boolean }>()
 const { models, options, selected, loading, warning } = useCatalog()
 const current = shallowRef<Snapshot>()
-const plan = shallowRef<string>()
-const nonPlan = shallowRef<string>()
+const plan = shallowRef(emptyPolicy())
+const nonPlan = shallowRef(emptyPolicy())
 const saving = shallowRef(false)
 const reading = shallowRef(false)
 const problem = shallowRef('')
 const busy = computed(() => saving.value || reading.value)
-const dirty = computed(() => plan.value !== current.value?.models?.plan || nonPlan.value !== current.value?.models?.nonPlan)
-const invalid = computed(() => {
-  if (!plan.value || !nonPlan.value)
-    return '请为两种模式各选择一个模型'
-  if (plan.value === nonPlan.value)
-    return 'Plan 和非 Plan 请选择不同的模型'
-  return ''
-})
+const original = shallowRef('')
+const dirty = computed(() => !!current.value && original.value !== JSON.stringify([plan.value, nonPlan.value]))
+const invalid = computed(() => !!policyError(plan.value) || !!policyError(nonPlan.value))
 async function update(save: boolean) {
   if (busy.value)
     return
   let draft: Snapshot | undefined
   if (save) {
-    if (!current.value || invalid.value || !dirty.value || !plan.value || !nonPlan.value)
+    if (!current.value || invalid.value || !dirty.value)
       return
     draft = {
       version: current.value.version,
@@ -45,8 +40,9 @@ async function update(save: boolean) {
   try {
     const snapshot = await settings(draft)
     current.value = snapshot
-    plan.value = snapshot.models?.plan
-    nonPlan.value = snapshot.models?.nonPlan
+    plan.value = snapshot.models?.plan ?? emptyPolicy()
+    nonPlan.value = snapshot.models?.nonPlan ?? emptyPolicy()
+    original.value = JSON.stringify([plan.value, nonPlan.value])
   }
   catch (err) {
     problem.value = err instanceof Error
@@ -70,7 +66,7 @@ onMounted(() => update(false))
         </h1>
         <span class="rounded-z bg-z-warning-container px-3 py-1.5 text-z-xs text-z-warning-on-container">独立预览 · 模拟数据</span>
       </div>
-      <ZCard header="模型选择" description="只切换模型，思考强度和其他请求参数跟随客户端">
+      <ZCard header="模型范围" description="范围内沿用客户端请求的模型。超出范围时，按当前模式的设置处理。">
         <template #actions>
           <span v-if="current?.models && !dirty" class="inline-flex items-center gap-1 text-z-sm text-z-success-text" role="status"><Check class="size-4" />已应用</span>
           <span v-else-if="dirty" role="status" class="text-z-sm text-z-text-secondary">尚未保存</span>
@@ -100,9 +96,8 @@ onMounted(() => update(false))
               <span v-else>只影响候选列表，账号仍由 CPR 选择</span>
             </div>
             <div class="flex min-w-0 flex-wrap items-center justify-between gap-3 border-0 border-t border-solid border-z-border-secondary pt-4">
-              <span v-if="invalid && dirty" role="status" class="text-z-sm text-z-warning-text">{{ invalid }}</span>
-              <span v-else class="text-z-sm text-z-text-secondary">保存后对 CPR「高级设置」范围内的请求生效，范围留空时适用全部</span>
-              <ZButton type="primary" :icon="Save" class="ml-auto" :loading="saving" :disabled="busy || !!invalid || !dirty" @click="update(true)">
+              <span class="text-z-sm text-z-text-secondary">仅处理 CPR「高级设置」中匹配的请求，保留客户端思考强度</span>
+              <ZButton type="primary" :icon="Save" class="ml-auto" :loading="saving" :disabled="busy || invalid || !dirty" @click="update(true)">
                 保存并应用
               </ZButton>
             </div>
