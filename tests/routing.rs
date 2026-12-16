@@ -398,6 +398,151 @@ async fn codex_last_mode_wins_and_other_fields_survive() {
 }
 
 #[tokio::test]
+async fn codex_mode_survives_flattened_instructions_and_mid_turn_reminders() {
+    let mut p = Peer::start().await;
+    let mut rule = draft("entry", "worker", None);
+    rule["models"]["clientKeyIds"] = json!(["dev"]);
+    rule["models"]["plan"]["outside"] = json!({"action":"pass"});
+    p.save(rule, 1).await;
+    let permissions = format!(
+        "<permissions instructions>{}</permissions instructions>",
+        "例".repeat(128)
+    );
+    for (protocol, field, kind) in [
+        ("openai", "input", "input_text"),
+        ("chat_completions", "messages", "text"),
+    ] {
+        for (case, initial, change, plan) in [
+            ("joined", PLAN, "", true),
+            ("enter", DEFAULT, PLAN, true),
+            ("leave", PLAN, DEFAULT, false),
+        ] {
+            let name = format!("{protocol}-{case}");
+            let reminder = if change.is_empty() {
+                String::new()
+            } else {
+                format!("<system-reminder>\n{permissions}{change}\n</system-reminder>")
+            };
+            let mut req = json!({"model":"entry","stream":true,field:[
+                {"role":"system","content":format!("Codex\n\n{permissions}{initial}")},
+                {"role":"user","content":"first"},
+                {"role":"assistant","content":DEFAULT},
+                {"role":"user","content":[{"type":kind,"text":format!("{reminder}continue")}]}
+            ]});
+            p.with_id(&name, "dev", req.clone(), protocol).await;
+            if plan {
+                p.preserved().await;
+            } else {
+                let (id, actual) = p.next().await;
+                req["model"] = json!("worker");
+                assert_eq!(actual, req, "{name}");
+                p.finish(id).await;
+            }
+            let records = p.records().await;
+            let row = records
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == name)
+                .unwrap();
+            assert_eq!(row["decision"]["plan"], plan);
+            assert_eq!(row["decision"]["routed"], req["model"]);
+            assert_eq!(
+                row["decision"]["action"],
+                if plan { "allowed" } else { "fallback" }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_recognizes_translated_codex_notices_without_matching_user_quotes() {
+    let mut p = configured().await;
+    for (initial, notice, expected) in [
+        (DEFAULT, PLAN.to_owned(), "planner"),
+        (PLAN, DEFAULT.to_owned(), "worker"),
+        (
+            DEFAULT,
+            format!("<permissions instructions>test</permissions instructions>\n\n{PLAN}"),
+            "planner",
+        ),
+        (DEFAULT, format!("Please explain\n{PLAN}"), "worker"),
+        (DEFAULT, format!("```xml\n{PLAN}\n```"), "worker"),
+        (DEFAULT, format!("<system-reminder>\n{PLAN}"), "worker"),
+        (
+            DEFAULT,
+            format!(
+                "<system-reminder>\n{PLAN}\n</system-reminder><system-reminder>\n{DEFAULT}\n</system-reminder>run"
+            ),
+            "worker",
+        ),
+        (
+            DEFAULT,
+            format!("Please explain <system-reminder>\n{PLAN}\n</system-reminder>"),
+            "worker",
+        ),
+        (
+            DEFAULT,
+            "<collaboration_mode># Plan Mode (Conversational)".into(),
+            "worker",
+        ),
+        (DEFAULT, "Please plan this task".into(), "worker"),
+        (DEFAULT, "<collaboration_mode># Plan for tomorrow\n</collaboration_mode>".into(),"worker"),
+        (DEFAULT, "<system-reminder>\n<collaboration_mode>plan\n</collaboration_mode>\n</system-reminder>".into(),"worker"),
+    ] {
+        p.routed(
+            json!({"model":"entry","messages":[
+            {"role":"system","content":initial},
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":PLAN},
+            {"role":"user","content":notice},
+            {"role":"user","content":"next"}
+        ],"reasoning_effort":"medium"}),
+            "chat_completions",
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn responses_recognizes_sub2api_developer_blocks_before_user_input() {
+    let mut p = configured().await;
+    let parts = |mode: &str| {
+        json!({"role":"user","content":[
+            {"type":"input_text","text":"<permissions instructions>demo</permissions instructions>"},
+            {"type":"input_text","text":mode}
+        ]})
+    };
+    for (initial, change, expected) in [
+        (PLAN, None, "planner"),
+        (DEFAULT, Some(PLAN), "planner"),
+        (PLAN, Some(DEFAULT), "worker"),
+    ] {
+        let mut input = vec![parts(initial), json!({"role":"user","content":"start"})];
+        if let Some(marker) = change {
+            input.extend([
+                json!({"role":"assistant","content":[{"type":"output_text","text":"ok"}]}),
+                json!({"role":"user","content":[{"type":"input_text","text":marker}]}),
+                json!({"role":"user","content":"continue"}),
+            ]);
+        }
+        p.routed(
+            json!({"model":"entry","input":input,"stream":true,"store":false}),
+            "openai",
+            expected,
+        )
+        .await;
+    }
+    for marker in [
+        PLAN,
+        "<collaboration_mode># Plan for tomorrow\n</collaboration_mode>",
+    ] {
+        p.routed(json!({"model":"entry","input":[{"role":"user","content":"start"},{"role":"assistant","content":"ok"},{"role":"user","content":marker}]}),"openai","worker").await;
+    }
+}
+
+#[tokio::test]
 async fn messages_and_chat_preserve_thinking_and_ignore_tools() {
     let mut p = configured().await;
     for (marker, model) in [
