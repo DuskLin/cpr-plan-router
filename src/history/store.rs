@@ -1,6 +1,6 @@
-//! 单线程顺序写入独立 SQLite 库，按请求开始时间清理 30 天前的记录
+//! 单线程顺序写入独立 SQLite 库，同一次查询共享统计和明细快照
 
-use super::{Job, Outcome, Query, RETENTION_MS, Row, now};
+use super::{Job, Outcome, Query, Row, now, retention};
 use rusqlite::{Connection, OpenFlags, ToSql, params};
 use serde_json::{Value, json};
 use std::{
@@ -52,7 +52,7 @@ fn database(instance: &str) -> Result<PathBuf, ()> {
 }
 
 fn open(instance: &str) -> Result<Connection, ()> {
-    let db = Connection::open_with_flags(
+    let mut db = Connection::open_with_flags(
         database(instance)?,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -71,16 +71,8 @@ fn open(instance: &str) -> Result<Connection, ()> {
         CREATE INDEX IF NOT EXISTS requests_time ON requests(started_at DESC,id DESC);
         CREATE INDEX IF NOT EXISTS requests_mode ON requests(plan,started_at DESC,id DESC);
         CREATE INDEX IF NOT EXISTS requests_key ON requests(client_key_id,started_at DESC,id DESC);").map_err(|_|())?;
-    cleanup(&db)?;
+    retention::initialize(&mut db, now()).map_err(|_| ())?;
     Ok(db)
-}
-fn cleanup(db: &Connection) -> Result<(), ()> {
-    db.execute(
-        "DELETE FROM requests WHERE started_at < ?1",
-        [now() - RETENTION_MS],
-    )
-    .map_err(|_| ())?;
-    Ok(())
 }
 
 fn insert(db: &Connection, row: Row) -> Result<(), ()> {
@@ -112,7 +104,9 @@ fn finish(db: &Connection, id: &str, client: &str, outcome: Outcome) -> Result<(
 
 fn list(db: &mut Connection, query: Query) -> Result<Value, ()> {
     let tx = db.transaction().map_err(|_| ())?;
-    let start = now() - RETENTION_MS;
+    let timestamp = now();
+    let start = retention::oldest_start(timestamp);
+    let stats = retention::stats(&tx, &query, timestamp).map_err(|_| ())?;
     let search = query.search.trim();
     // 仅拼接固定 SQL 片段，筛选值单独绑定，便于 SQLite 直接使用模式与 Key 的时间索引
     let mut filter = String::from(" FROM requests WHERE started_at >= ?");
@@ -134,15 +128,13 @@ fn list(db: &mut Connection, query: Query) -> Result<Value, ()> {
         );
         args.extend([&search as &dyn ToSql; 4]);
     }
-    // 统计与列表共用筛选条件及读事务，只有插件实际回退的请求计为转换
-    let counts = format!(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE plan = 1),
-         COUNT(*) FILTER (WHERE json_extract(decision, '$.action') = 'fallback'){filter}"
-    );
-    let (total, plan, converted): (i64, i64, i64) = tx
-        .query_row(&counts, args.as_slice(), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
+    // 分页只使用仍可搜索的明细数量
+    let total: i64 = tx
+        .query_row(
+            &format!("SELECT COUNT(*){filter}"),
+            args.as_slice(),
+            |row| row.get(0),
+        )
         .map_err(|_| ())?;
     let size = i64::from(query.page_size);
     let page = i64::from(query.page).min(((total + size - 1) / size).max(1));
@@ -176,8 +168,7 @@ fn list(db: &mut Connection, query: Query) -> Result<Value, ()> {
         "items": items,
         "page": page,
         "total": total,
-        "planCount": plan,
-        "convertedCount": converted,
+        "stats": stats,
     }))
 }
 
@@ -194,7 +185,7 @@ pub(super) fn run(rx: Receiver<Job>, instance: &str, dropped: &AtomicU64) {
         let job = rx.recv_timeout(interval.saturating_sub(last_check.elapsed()));
         if last_check.elapsed() >= interval {
             if let Some(db) = &connection {
-                if cleanup(db).is_err() {
+                if retention::cleanup(db, now()).is_err() {
                     connection = None;
                 }
             } else {

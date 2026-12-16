@@ -52,7 +52,7 @@ pub fn registration() -> ManagementRegistration {
             id: "routing".into(),
             title: "Plan 模式路由".into(),
             description: Some(
-                "按 Client Key 配置 Plan 和非 Plan 的模型范围，查看最近 30 天的请求记录".into(),
+                "按 Client Key 配置 Plan 和非 Plan 的模型范围，查看请求记录和近 30 天统计".into(),
             ),
             entry: "web/index.html".into(),
             icon: None,

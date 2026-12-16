@@ -31,29 +31,38 @@ export interface RequestRow {
   } | null
 }
 
-export interface RecordStats {
+interface Counts {
   inbound: number
   plan: number
   nonPlan: number
   converted: number
 }
 
+export type StatsPeriod = 'last30Days' | 'last7Days' | 'yesterday' | 'today'
+export type RecordStats = Record<StatsPeriod, Counts>
+
+function isCounts(value: unknown): value is Counts {
+  return isRecord(value) && typeof value.inbound === 'number' && typeof value.plan === 'number'
+    && typeof value.nonPlan === 'number' && typeof value.converted === 'number'
+}
+
+function isStats(value: unknown): value is RecordStats {
+  return isRecord(value) && isCounts(value.last30Days) && isCounts(value.last7Days)
+    && isCounts(value.yesterday) && isCounts(value.today)
+}
+
 export async function records(data: RecordQuery) {
   const result = await request({ method: 'POST', url: 'api/records', data })
   if (!isRecord(result) || !Array.isArray(result.items)
     || typeof result.total !== 'number' || typeof result.page !== 'number' || typeof result.missedUpdates !== 'number'
-    || typeof result.planCount !== 'number' || typeof result.convertedCount !== 'number'
+    || !isStats(result.stats)
     || !result.items.every(row => isRecord(row) && isRecord(row.decision) && (row.outcome === null || isRecord(row.outcome)))) {
     throw new Error('无法读取请求记录')
   }
   return {
     items: result.items as RequestRow[],
-    stats: {
-      inbound: result.total,
-      plan: result.planCount,
-      nonPlan: result.total - result.planCount,
-      converted: result.convertedCount,
-    } satisfies RecordStats,
+    total: result.total,
+    stats: result.stats,
     page: result.page,
     missedUpdates: result.missedUpdates,
   }

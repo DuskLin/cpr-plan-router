@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { TableColumn } from '@codex-proxy/ui'
-import type { RequestRow } from '@/api/modules/records'
+import type { RequestRow, StatsPeriod } from '@/api/modules/records'
 import { ZAlert, ZButton, ZCard, ZInput, ZPagination, ZSegmented, ZSelect, ZTable, ZTag } from '@codex-proxy/ui'
 import { Activity, ArrowRightLeft, ClipboardList, CornerDownRight, Play, RefreshCw, Search } from '@lucide/vue'
+import { shallowRef } from 'vue'
 import { useRecords } from '@/composables/useRecords'
 
 const refreshInterval = defineModel<string>('refreshInterval', { required: true })
@@ -15,6 +16,13 @@ const intervals = [
   { label: '关闭自动刷新', value: '0' },
 ]
 const { mode, client, search, options, names, items, page, size, total, stats, missed, loading, polling, error, keyError, load, refresh } = useRecords(refreshInterval)
+const period = shallowRef<StatsPeriod>('last30Days')
+const periods = [
+  { label: '最近 30 天', value: 'last30Days' },
+  { label: '最近 7 天', value: 'last7Days' },
+  { label: '昨天', value: 'yesterday' },
+  { label: '今天', value: 'today' },
+] satisfies { label: string, value: StatsPeriod }[]
 const metrics = [
   {
     key: 'inbound',
@@ -124,8 +132,10 @@ const statuses = {
   cancelled: { text: '取消', type: 'info' },
   incomplete: { text: '未完成', type: 'warning' },
 } as const
-const date = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' })
+const timeZone = 'Asia/Shanghai'
+const date = new Intl.DateTimeFormat('zh-CN', { timeZone, month: '2-digit', day: '2-digit' })
 const time = new Intl.DateTimeFormat('zh-CN', {
+  timeZone,
   hour: '2-digit',
   minute: '2-digit',
   second: '2-digit',
@@ -142,6 +152,10 @@ function latency(ms?: number | null) {
 
 <template>
   <section aria-label="请求统计" :aria-busy="loading" class="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-4">
+    <div class="col-span-full flex min-w-0 flex-wrap items-center justify-between gap-2">
+      <ZSegmented v-model="period" aria-label="统计时段" size="small" :options="periods" />
+      <span class="text-z-xs text-z-text-secondary">北京时间 · 按模式和 Key 统计 · 转换仅计模型回退</span>
+    </div>
     <ZCard v-for="metric in metrics" :key="metric.key" as="article" padding="compact" class="min-w-0">
       <div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
         <span class="inline-flex size-9 shrink-0 items-center justify-center rounded-z" :class="metric.tone">
@@ -149,12 +163,12 @@ function latency(ms?: number | null) {
         </span>
         <div class="min-w-0">
           <span class="block text-z-sm font-emphasis text-z-text-secondary">{{ metric.label }}</span>
-          <strong class="mt-1 block break-all font-mono text-xl leading-tight font-heavy text-z-text tabular-nums lg:text-2xl">{{ stats?.[metric.key].toLocaleString('zh-CN') ?? '—' }}</strong>
+          <strong class="mt-1 block break-all font-mono text-xl leading-tight font-heavy text-z-text tabular-nums lg:text-2xl">{{ stats?.[period][metric.key].toLocaleString('zh-CN') ?? '—' }}</strong>
         </div>
       </div>
     </ZCard>
   </section>
-  <ZCard header="请求记录" description="最近 30 天 · 按当前筛选条件统计，转换仅计模型回退">
+  <ZCard header="请求记录" description="最近 30 天内最新的 9,999 条 · 搜索仅筛选明细">
     <template #actions>
       <div class="flex items-center gap-2">
         <ZButton :icon="RefreshCw" :loading="loading || polling" size="small" @click="refresh">

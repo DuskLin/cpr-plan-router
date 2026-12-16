@@ -928,15 +928,19 @@ async fn history_joins_by_request_and_key_redacts_content_and_survives_restart()
         let result = p.list(json!({"page":1, "pageSize":1, "plan":plan})).await;
         assert_eq!(result["items"].as_array().unwrap().len(), 1);
         assert_eq!(result["total"], total);
-        assert_eq!(result["planCount"], plans);
-        assert_eq!(result["convertedCount"], converted);
+        assert_eq!(
+            result["stats"]["last30Days"],
+            json!({
+                "inbound": total, "plan": plans, "nonPlan": total - plans, "converted": converted
+            })
+        );
     }
     let empty = p
         .list(json!({"page":1,"pageSize":10,"search":"missing"}))
         .await;
-    for key in ["total", "planCount", "convertedCount"] {
-        assert_eq!(empty[key], 0);
-    }
+    assert_eq!(empty["total"], 0);
+    // 搜索只查明细，已被淘汰的请求 ID 不保存在统计中
+    assert_eq!(empty["stats"]["last30Days"]["inbound"], 2);
     let rows = p.records().await;
     assert_eq!(rows.as_array().unwrap().len(), 2);
     assert!(!rows.to_string().contains("PRIVATE_TASK"));
@@ -996,8 +1000,8 @@ async fn sqlite_keeps_more_than_200_rows_and_pages_filtered_results() {
         .list(json!({"page":3,"pageSize":100,"plan":false,"search":"WoRk"}))
         .await;
     assert_eq!(results["total"], 204);
-    assert_eq!(results["planCount"], 0);
-    assert_eq!(results["convertedCount"], 0);
+    assert_eq!(results["stats"]["last30Days"]["plan"], 0);
+    assert_eq!(results["stats"]["last30Days"]["converted"], 0);
     assert_eq!(results["missedUpdates"], 0);
     assert_eq!(results["items"].as_array().unwrap().len(), 4);
     assert_eq!(results["items"][3]["id"], "id-000");
@@ -1006,6 +1010,7 @@ async fn sqlite_keeps_more_than_200_rows_and_pages_filtered_results() {
         .list(json!({"page":99,"pageSize":10,"clientKeyId":"team","search":"id-00"}))
         .await;
     assert_eq!(filtered["total"], 5);
+    assert_eq!(filtered["stats"]["last30Days"]["inbound"], 102);
     assert_eq!(filtered["page"], 1);
     assert_eq!(filtered["items"][0]["id"], "id-009");
     for filter in [
@@ -1030,11 +1035,22 @@ async fn sqlite_keeps_more_than_200_rows_and_pages_filtered_results() {
 }
 
 #[tokio::test]
-async fn sqlite_filters_expired_rows_immediately_and_deletes_on_reopen() {
+async fn sqlite_caps_details_without_losing_counts_or_reviving_evicted_requests() {
     let mut p = configured().await;
-    for id in ["keep", "expire"] {
+    assert_eq!(p.records().await, json!([]));
+    let db = p.db();
+    // 同一毫秒的记录按请求 ID 排序，跨 Key 共享明细上限
+    db.execute_batch(
+        "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 10000)
+         INSERT INTO requests(id,client_key_id,started_at,endpoint,plan,decision)
+         SELECT printf('old-%05d', i), 'team', unixepoch()*1000-60000, '/v1/responses', 1,
+         json_object('requested','entry','routed','planner','action','fallback','plan',json('true'))
+         FROM seq;",
+    )
+    .unwrap();
+    for _ in 0..2 {
         p.with_id(
-            id,
+            "newest",
             "dev",
             json!({"model":"worker","input":"work"}),
             "openai",
@@ -1042,22 +1058,99 @@ async fn sqlite_filters_expired_rows_immediately_and_deletes_on_reopen() {
         .await;
         p.preserved().await;
     }
-    assert_eq!(p.records().await.as_array().unwrap().len(), 2);
-    let db = p.db();
-    db.execute("UPDATE requests SET started_at=started_at-(CASE id WHEN 'keep' THEN 29 ELSE 31 END)*86400000",[]).unwrap();
-    let recent = p.list(json!({"page":1,"pageSize":20})).await;
-    assert_eq!(recent["total"], 1);
-    assert_eq!(recent["planCount"], 0);
-    assert_eq!(recent["convertedCount"], 0);
-    let retained = recent["items"].clone();
-    assert_eq!(retained.as_array().unwrap().len(), 1);
-    assert_eq!(retained[0]["id"], "keep");
-    let mut restarted = Peer::at(p.root.clone(), "test").await;
-    assert_eq!(restarted.records().await, retained);
+    p.completed("old-00001", "team", true).await;
+    let q = json!({"page":1,"pageSize":1});
+    let result = p.list(q.clone()).await;
+    assert_eq!(result["total"], 9999);
+    assert_eq!(result["items"][0]["id"], "newest");
+    assert_eq!(
+        result["stats"]["last30Days"],
+        json!({
+            "inbound":10001,"plan":10000,"nonPlan":1,"converted":10000
+        })
+    );
+    let team = p
+        .list(json!({"page":9999,"pageSize":1,"clientKeyId":"team"}))
+        .await;
+    assert_eq!(team["total"], 9998);
+    assert_eq!(team["items"][0]["id"], "old-00003");
+    assert_eq!(team["stats"]["last30Days"]["inbound"], 10000);
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        1
+        9999
+    );
+    let root = p.root.clone();
+    p._child.kill().await.unwrap();
+    let mut restarted = Peer::at(root, "test").await;
+    assert_eq!(restarted.list(q).await, result);
+}
+
+#[tokio::test]
+async fn sqlite_counts_beijing_calendar_days_and_prunes_expired_rows_on_reopen() {
+    let mut p = configured().await;
+    assert_eq!(p.records().await, json!([]));
+    let db = p.db();
+    // 北京时间零点、前一毫秒和各窗口的左右边界
+    let midnight: i64 = db
+        .query_row(
+            "SELECT unixepoch('now','+8 hours','start of day','-8 hours')*1000",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let day = 86_400_000;
+    for (id, age) in [
+        0,
+        1,
+        day,
+        day + 1,
+        6 * day,
+        6 * day + 1,
+        29 * day,
+        29 * day + 1,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.execute(
+            "INSERT INTO requests(id,client_key_id,started_at,endpoint,plan,decision)
+            VALUES(?1, 'dev', ?2, '/v1/responses', 0, ?3)",
+            rusqlite::params![
+                id.to_string(),
+                midnight - age,
+                json!({"requested":"A","routed":"A","plan":false,"action":"allowed"}).to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let result = p.list(json!({"page":1,"pageSize":10})).await;
+    assert_eq!(result["total"], 7);
+    assert_eq!(result["items"][6]["id"], "6");
+    for (window, n) in [
+        ("today", 1),
+        ("yesterday", 2),
+        ("last7Days", 5),
+        ("last30Days", 7),
+    ] {
+        assert_eq!(
+            result["stats"][window],
+            json!({"inbound":n,"plan":0,"nonPlan":n,"converted":0}),
+            "{window}"
+        );
+    }
+    let mut restarted = Peer::at(p.root.clone(), "test").await;
+    assert_eq!(restarted.records().await, result["items"]);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM requests", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        7
+    );
+    assert_eq!(
+        db.query_row("SELECT SUM(inbound) FROM daily_stats", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        7
     );
 }
 

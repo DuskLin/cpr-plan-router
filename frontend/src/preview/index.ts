@@ -1,12 +1,14 @@
 // @env browser
 import type { PluginHost } from '@/api/host'
 import type { Snapshot } from '@/api/modules/models'
-import type { RecordQuery, RequestRow } from '@/api/modules/records'
+import type { RecordQuery, RecordStats, RequestRow } from '@/api/modules/records'
 import { applyTheme, createTheme } from '@codex-proxy/ui/theme'
 
 function previewRecords(filter: RecordQuery) {
   const now = Date.now()
-  const rows = Array.from({ length: 24 }, (_, i): RequestRow => {
+  const day = 86_400_000
+  const today = now - (now + 8 * 3_600_000) % day
+  const scoped = Array.from({ length: 24 }, (_, i): RequestRow => {
     const plan = i % 3 !== 1
     const action = plan
       ? (i % 2
@@ -29,7 +31,9 @@ function previewRecords(filter: RecordQuery) {
       clientKeyId: i % 3 === 0
         ? 'dev'
         : 'team',
-      startedAt: now - 1000 * i * 108,
+      startedAt: i < 8
+        ? Math.max(today, now - 108_000 * i)
+        : today - (i - 8) * day / 2 - 108_000,
       endpoint: '/v1/responses',
       decision: {
         requested,
@@ -56,15 +60,31 @@ function previewRecords(filter: RecordQuery) {
           },
     }
   }).filter(row => (filter.plan === null || row.decision.plan === filter.plan)
-    && (!filter.clientKeyId || row.clientKeyId === filter.clientKeyId)
-    && [row.decision.requested, row.decision.routed, row.id].some(value => value.includes(filter.search.toLowerCase())))
-  const { pageSize, page } = filter
+    && (!filter.clientKeyId || row.clientKeyId === filter.clientKeyId))
+  function counts(start: number, end = today + day) {
+    const matches = scoped.filter(row => row.startedAt >= start && row.startedAt < end)
+    const plan = matches.filter(row => row.decision.plan).length
+    return {
+      inbound: matches.length,
+      plan,
+      nonPlan: matches.length - plan,
+      converted: matches.filter(row => row.decision.action === 'fallback').length,
+    }
+  }
+  const rows = scoped.filter(row => [row.decision.requested, row.decision.routed, row.id]
+    .some(value => value.includes(filter.search.toLowerCase())))
+  const { pageSize } = filter
+  const page = Math.min(filter.page, Math.max(1, Math.ceil(rows.length / pageSize)))
   return {
     items: rows.slice((page - 1) * pageSize, page * pageSize),
     page,
     total: rows.length,
-    planCount: rows.filter(row => row.decision.plan).length,
-    convertedCount: rows.filter(row => row.decision.action === 'fallback').length,
+    stats: {
+      last30Days: counts(today - 29 * day),
+      last7Days: counts(today - 6 * day),
+      yesterday: counts(today - day, today),
+      today: counts(today),
+    } satisfies RecordStats,
     missedUpdates: 0,
   }
 }

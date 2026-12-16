@@ -1,5 +1,6 @@
 //! 插件私有请求记录，只关联命中规则的请求，不保存正文、认证头或响应内容
 
+mod retention;
 mod store;
 
 use crate::settings::Action;
@@ -23,7 +24,6 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

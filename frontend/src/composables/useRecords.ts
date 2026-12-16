@@ -18,7 +18,7 @@ export function useRecords(interval: Ref<string>) {
   const page = shallowRef(1)
   const size = shallowRef(10)
   const stats = shallowRef<RecordStats>()
-  const total = computed(() => stats.value?.inbound ?? 0)
+  const total = shallowRef(0)
   const loading = shallowRef(false)
   const polling = shallowRef(false)
   const error = shallowRef('')
@@ -58,6 +58,7 @@ export function useRecords(interval: Ref<string>) {
         return
       error.value = ''
       items.value = result.items
+      total.value = result.total
       stats.value = result.stats
       page.value = result.page
       missed.value = result.missedUpdates
@@ -69,6 +70,7 @@ export function useRecords(interval: Ref<string>) {
         ? e.message
         : '请求记录加载失败，请重试'
       items.value = []
+      total.value = 0
       stats.value = undefined
     }
     finally {
