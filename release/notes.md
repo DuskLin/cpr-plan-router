@@ -1,16 +1,13 @@
-# v0.2.2
+# v0.2.3
 
-## 请求记录与统计
+## 问题修复
 
-- 每个插件实例在最近 30 天内最多保留最新的 9,999 条请求明细
-- 独立统计入站、Plan、非 Plan 和转换请求数，明细达到上限后仍会继续累计
-- 支持切换最近 30 天、最近 7 天、昨天和今天，按北京时间划分自然日，最近 7 天和 30 天均含今天
-- 模式和 Key 筛选同时影响统计与明细，搜索模型或请求 ID 只筛选明细
+- 默认由 CPR 直接交付响应，避免 Plan 路由插件逐帧回传大响应时导致 502 或流中断
+- 保留 Plan 判断、模型回退、Client Key 范围、请求记录和统计
 
 ## 升级须知
 
-首次启动会先汇总现有数据库中仍在统计期内的记录，再删除超出上限的旧明细。若需保留完整明细，请在升级前[备份实例数据库](https://github.com/DuskLin/cpr-plan-router/blob/v0.2.2/README.md#sqlite-存储)。切回旧版无法恢复已删除的记录
+- 「插件参数 → 按响应 ID 继承 Plan 模式」默认关闭。只有 `previous_response_id` 而没有模式标记的请求会按非 Plan 规则处理。请优先让客户端携带模式指令，重新开启该选项会恢复大帧风险
+- 在「插件设置 → 高级设置」中保留「请求完成与用量」，关闭「上游 WebSocket 事件」并保存。CPR v3.65.0 由宿主管理订阅，安装包无法自动取消这项逐帧通知
 
-在 CPR 插件详情中检查更新，或通过 GitHub 仓库 `DuskLin/cpr-plan-router` 安装。沿用原有模型规则和 Key 设置，支持 CPR 稳定版 `>=3.65.0, <4.0.0`
-
-[完整变更](https://github.com/DuskLin/cpr-plan-router/compare/v0.2.1...v0.2.2)
+[配置说明](https://github.com/DuskLin/cpr-plan-router/blob/v0.2.3/README.md#事件观察与响应透传) · [完整变更](https://github.com/DuskLin/cpr-plan-router/compare/v0.2.2...v0.2.3)

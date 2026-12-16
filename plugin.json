@@ -4,7 +4,7 @@
   "name": "plan-router",
   "displayName": "Plan 模式路由",
   "description": "按 Client Key 应用 Plan 与非 Plan 模型范围，范围外可放行或回退，保留最多 9,999 条请求记录和近 30 天统计",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "license": "Apache-2.0",
   "engines": {
     "codex-proxy-rs": ">=3.65.0, <4.0.0"
@@ -37,7 +37,14 @@
   },
   "configurationSchema": {
     "type": "object",
-    "properties": {},
+    "properties": {
+      "observeResponseIds": {
+        "type": "boolean",
+        "title": "按响应 ID 继承 Plan 模式",
+        "description": "默认关闭，响应由 CPR 直接透传。开启后需要逐帧读取 Responses 响应，CPR v3.65.0 遇到大帧可能返回 502 或中断响应",
+        "default": false
+      }
+    },
     "additionalProperties": false
   },
   "resources": {

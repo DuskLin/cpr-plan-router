@@ -2,7 +2,7 @@
 
 use gateway_plugin_sdk::{
     CallContext, Frame, Handshake, Manifest, Message, PROTOCOL_VERSION, Stage,
-    call::middleware::MiddlewareBodyFrame,
+    call::middleware::{MiddlewareBodyDisposition, MiddlewareBodyFrame},
     client::{read_frame, write_frame},
 };
 use serde_json::{Value, json};
@@ -24,6 +24,13 @@ impl Peer {
         Self::at(Arc::new(tempfile::tempdir().unwrap()), "test").await
     }
     async fn at(root: Arc<tempfile::TempDir>, instance: &str) -> Self {
+        Self::with_configuration(root, instance, json!({})).await
+    }
+    async fn with_configuration(
+        root: Arc<tempfile::TempDir>,
+        instance: &str,
+        configuration: Value,
+    ) -> Self {
         let plugins = root.path().join("plugins");
         std::fs::create_dir_all(&plugins).unwrap();
         let work = tempfile::Builder::new()
@@ -55,7 +62,7 @@ impl Peer {
             instance_id: instance.into(),
             generation: 1,
             incarnation: "test".into(),
-            configuration: json!({}),
+            configuration,
             contributes: manifest.contributes,
         };
         p.send(Message::Hello { handshake }, vec![]).await;
@@ -148,8 +155,9 @@ impl Peer {
             self.send(
                 Message::Credit {
                     id,
-                    bytes: 1024 * 1024,
-                    frames: 64,
+                    // CPR 3.65 的初始流量窗口
+                    bytes: 256 * 1024,
+                    frames: 32,
                 },
                 vec![],
             )
@@ -254,47 +262,147 @@ impl Peer {
         let (id, _, _) = self.callback("host.http.body_read").await;
         self.reply(id, json!({"eof":true}), vec![]).await;
     }
+    // 宿主持有源帧，透传必须归还未读的原句柄，观察路径则逐帧验证内容和终态
+    async fn deliver_response(&mut self, call: u64, framing: &str, chunks: &[Vec<u8>]) -> bool {
+        let handle = json!({"handle":format!("out-{call}"), "framing":framing});
+        self.reply(
+            call,
+            json!({"response":"r","protocol":"openai","status":200,"body":handle}),
+            vec![],
+        )
+        .await;
+        let Message::Result { result, .. } = self.recv().await.message else {
+            panic!("缺少响应头")
+        };
+        assert_eq!(result["response"], "r");
+        let mut sent = 0;
+        let mut received = 0;
+        loop {
+            let frame = self.recv().await;
+            match frame.message {
+                Message::Callback {
+                    id, method, params, ..
+                } => {
+                    assert_eq!(method, "host.middleware.body_read");
+                    assert_eq!(params["handle"], handle["handle"]);
+                    let eof = sent == chunks.len();
+                    let bytes = chunks.get(sent).cloned().unwrap_or_default();
+                    assert!(bytes.len() as u64 <= params["maximum_bytes"].as_u64().unwrap());
+                    self.reply(
+                        id,
+                        json!({
+                            "framing":framing,"source_id":if eof {0} else {sent+1},
+                            "terminal":sent+1==chunks.len(), "eof":eof
+                        }),
+                        bytes,
+                    )
+                    .await;
+                    sent += 1;
+                }
+                Message::Stream { .. } => {
+                    assert!(frame.payload.len() <= 256 * 1024);
+                    let part = MiddlewareBodyFrame::decode(&frame.payload).unwrap();
+                    assert_eq!(part.payload, chunks[received]);
+                    // 映射帧由宿主按来源 ID 恢复终态，不能自行标记终态
+                    assert!(!part.terminal);
+                    assert_eq!(part.source_id(), received as u64 + 1);
+                    assert_eq!(part.disposition(), MiddlewareBodyDisposition::Only);
+                    received += 1;
+                }
+                Message::End { error: None, .. } => break,
+                other => panic!("流异常 {other:?}"),
+            }
+        }
+        if result["body"]["kind"] == "pass_through" {
+            assert_eq!(result["body"]["body"], handle);
+            assert_eq!((sent, received), (0, 0));
+            true
+        } else {
+            assert_eq!(result["body"], json!({"kind":"stream","framing":framing}));
+            assert_eq!((sent, received), (chunks.len() + 1, chunks.len()));
+            false
+        }
+    }
+}
+
+fn response_created(size: usize, ws: bool) -> Vec<u8> {
+    let encode = |padding: &str| {
+        let event = json!({"type":"response.created","response":{"id":"r","tools":[{"description":padding}]}});
+        if ws {
+            event.to_string()
+        } else {
+            format!("event: response.created\ndata: {event}\n\n")
+        }
+    };
+    encode(&"a".repeat(size - encode("").len())).into_bytes()
 }
 
 #[tokio::test]
-async fn stream_keeps_frame_bytes_and_binds_websocket_continuation() {
+async fn responses_pass_through_unread_host_bodies_even_above_the_credit_window() {
     let mut p = configured().await;
+    for ws in [false, true] {
+        let framing = if ws { "json_document" } else { "sse_event" };
+        for kib in [128, 256, 850, 1024] {
+            let id = format!("req-{framing}-{kib}");
+            let mut req = json!({"model":"entry","stream":true,"instructions":PLAN,"input":"work"});
+            if ws {
+                req["type"] = json!("response.create");
+            }
+            p.with_id(&id, "dev", req, "openai").await;
+            let (call, body) = p.next().await;
+            assert_eq!(body["model"], "planner");
+            let source = response_created(kib * 1024, ws);
+            let done = r#"{"type":"response.completed","response":{"id":"r"}}"#;
+            let terminal = if ws {
+                done.to_owned()
+            } else {
+                format!("data: {done}\n\n")
+            };
+            assert!(
+                p.deliver_response(call, framing, &[source, terminal.into_bytes()])
+                    .await,
+                "{id}"
+            );
+            p.completed(&id, "dev", true).await;
+        }
+    }
+    let history = p.list(json!({"page":1,"pageSize":10})).await;
+    assert_eq!(
+        history["stats"]["last30Days"],
+        json!({"inbound":8,"plan":8,"nonPlan":0,"converted":8})
+    );
+    assert!(
+        history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["outcome"]["input"] == 125)
+    );
+    p.routed(
+        json!({"model":"entry","previous_response_id":"r","input":"continue"}),
+        "openai",
+        "worker",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn opt_in_keeps_frame_bytes_and_binds_websocket_continuation() {
+    let mut p = Peer::with_configuration(
+        Arc::new(tempfile::tempdir().unwrap()),
+        "test",
+        json!({"observeResponseIds":true}),
+    )
+    .await;
+    p.save(draft("planner", "worker", None), 1).await;
     p.request(json!({"model":"F","stream":true,"input":[{"role":"developer","content":PLAN},{"role":"user","content":"plan it"}]}),"openai").await;
     let (id, body) = p.next().await;
     assert_eq!(body["model"], "planner");
-    p.reply(id,json!({"response":"r","protocol":"openai","status":200,"body":{"handle":"out","framing":"sse_event"}}),vec![]).await;
-    assert!(matches!(p.recv().await.message, Message::Result { .. }));
     let chunks = [
-        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r\"}}\n\n",
-        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"total_tokens\":379}}}\n\n",
+        response_created(128 * 1024, false),
+        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"usage\":{\"total_tokens\":379}}}\n\n".to_vec(),
     ];
-    let mut sent = 0;
-    let mut received = 0;
-    loop {
-        let f = p.recv().await;
-        match f.message {
-            Message::Callback { id, method, .. } => {
-                assert_eq!(method, "host.middleware.body_read");
-                let eof = sent == chunks.len();
-                let raw = chunks
-                    .get(sent)
-                    .copied()
-                    .unwrap_or_default()
-                    .as_bytes()
-                    .to_vec();
-                p.reply(id,json!({"framing":"sse_event","source_id":if eof{0}else{sent+1},"terminal":sent==1,"eof":eof}),raw).await;
-                sent += 1;
-            }
-            Message::Stream { .. } => {
-                let part = MiddlewareBodyFrame::decode(&f.payload).unwrap();
-                assert_eq!(part.payload, chunks[received].as_bytes());
-                received += 1;
-            }
-            Message::End { error: None, .. } => break,
-            _ => panic!("流异常 {:?}", f.message),
-        }
-    }
-    assert_eq!(received, 2);
+    assert!(!p.deliver_response(id, "sse_event", &chunks).await);
     let ws = json!({"type":"response.create","model":"F","previous_response_id":"r","input":[{"type":"function_call_output","call_id":"tool","output":"Exited Plan Mode"}]});
     p.request(ws, "openai").await;
     let (id, body) = p.next().await;

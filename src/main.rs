@@ -36,7 +36,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let settings = Arc::new(Settings::default());
     let shared = settings.clone();
-    let modes = Arc::new(Modes::default());
+    // 缺少配置的旧实例也走透传路径，只有显式开启时才分配续接缓存
+    let modes = (hello.configuration.get("observeResponseIds") == Some(&Value::Bool(true)))
+        .then(|| Arc::new(Modes::default()));
     let records = Arc::new(History::new(&hello.instance_id));
     let shutdown = records.clone();
     let observed = records.clone();
@@ -63,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn route(
     mut call: RequestCall,
     settings: Arc<Settings>,
-    modes: Arc<Modes>,
+    modes: Option<Arc<Modes>>,
     records: Arc<History>,
 ) -> Result<MiddlewareResponse, PluginFault> {
     let head = &call.request.head;
@@ -84,13 +86,13 @@ async fn route(
     {
         return call.next.run(call.request).await;
     }
-    let client = head.client_key_id.clone();
-    let responses = head.protocol == "openai";
+    let continuation = modes
+        .filter(|_| head.protocol == "openai")
+        .map(|modes| (modes, head.client_key_id.clone()));
     let protocol = head.protocol.clone();
     let wire = std::mem::take(&mut call.request.body);
     // 大请求的解析和序列化不阻塞 RPC 会话，范围内及放行请求都沿用原始正文
-    let history = modes.clone();
-    let owner = client.clone();
+    let history = continuation.clone();
     let (wire, change, decision) = tokio::task::spawn_blocking(move || {
         let Ok(mut body) = serde_json::from_slice::<Value>(&wire) else {
             return (wire, None, None);
@@ -100,10 +102,8 @@ async fn route(
         };
         let plan = mode::detect(&body, &protocol)
             .or_else(|| {
-                if !responses {
-                    return None;
-                }
-                history.previous(&owner, body["previous_response_id"].as_str()?)
+                let (modes, owner) = history.as_ref()?;
+                modes.previous(owner, body["previous_response_id"].as_str()?)
             })
             .unwrap_or(false);
         let Some(models) = snapshot.models.as_ref() else {
@@ -134,12 +134,12 @@ async fn route(
         Some(new) => call.request.replace_body(new.map_err(|_| fault())?),
         None => call.request.body = wire,
     }
+    // 未读的响应句柄能由宿主直接交付，逐帧观察会让整个响应事件受 RPC 窗口限制
+    let (Some((modes, client)), Some(plan)) = (continuation, plan) else {
+        return call.next.run(call.request).await;
+    };
     let mut response = call.next.run(call.request).await?;
-    if responses
-        && let Some(plan) = plan
-        && (200..300).contains(&response.status)
-        && response.body.framing().is_some()
-    {
+    if (200..300).contains(&response.status) && response.body.framing().is_some() {
         response.body = response
             .body
             .inspect_frames(move |frame| modes.observe(&client, &frame.payload, plan))?;
