@@ -8,24 +8,30 @@ mod settings;
 
 use continuation::Modes;
 use gateway_plugin_sdk::{
-    ErrorCode, Manifest, PluginFault,
+    ErrorCode, Manifest, PluginFault, Stage,
     client::{
-        MiddlewareResponse, PluginBuilder, PluginSession, RequestCall, SessionConfig, SessionError,
-        methods,
+        MiddlewareInput, MiddlewareResponse, PluginBuilder, PluginCall, PluginSession, RequestCall,
+        SessionConfig, SessionError, methods,
     },
 };
 use history::{Decision, History};
 use serde_json::Value;
-use settings::Settings;
+use settings::{Models, Settings};
 use std::sync::Arc;
 
 const MANIFEST: &[u8] = include_bytes!("../plugin.json");
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsFd;
+    use tokio::net::unix::pipe::{Receiver, Sender};
+
+    // CPR 使用匿名管道，直接等待管道就绪，避免每次读写都往返阻塞线程池
+    let input = Receiver::from_owned_fd(std::io::stdin().as_fd().try_clone_to_owned()?)?;
+    let output = Sender::from_owned_fd(std::io::stdout().as_fd().try_clone_to_owned()?)?;
     let session = PluginSession::accept(
-        tokio::io::stdin(),
-        tokio::io::stdout(),
+        tokio::io::BufReader::with_capacity(16 * 1024, input),
+        tokio::io::BufWriter::with_capacity(16 * 1024, output),
         SessionConfig::default(),
     )
     .await?;
@@ -49,7 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let records = observed.clone();
             async move { records.observe(call).await }
         })?
-        .middleware(move |call: RequestCall| {
+        .middleware(move |call: RoutingCall| {
             route(call, shared.clone(), modes.clone(), routing.clone())
         })?
         .management(management::registration(), move |call| {
@@ -62,8 +68,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+// 正文单独持有，SDK 仍负责校验调用身份、挂载点和 next 的单次消费
+// 未替换时由宿主保留原文，避免 RequestCall 为比较修改再复制一份正文
+struct RoutingCall {
+    call: RequestCall,
+    wire: Vec<u8>,
+}
+
+impl MiddlewareInput for RoutingCall {
+    type Output = MiddlewareResponse;
+
+    fn accepts(stage: Stage) -> bool {
+        stage == Stage::Request
+    }
+
+    fn decode(mut input: PluginCall) -> Result<Self, PluginFault> {
+        let wire = std::mem::take(&mut input.payload);
+        let call = RequestCall::try_from(input)?;
+        Ok(Self { call, wire })
+    }
+}
+
+struct Routing {
+    decision: Decision,
+    replacement: Option<Vec<u8>>,
+}
+
+fn decide(
+    mut wire: Vec<u8>,
+    models: &Models,
+    protocol: &str,
+    history: Option<&(Arc<Modes>, String)>,
+) -> Result<Option<Routing>, PluginFault> {
+    let Some(body) = mode::Request::parse(&wire, protocol) else {
+        return Ok(None);
+    };
+    let Some(original) = body.model() else {
+        return Ok(None);
+    };
+    let (explicit, effort) = body.inspect(protocol);
+    let plan = explicit
+        .or_else(|| {
+            let (modes, owner) = history?;
+            modes.previous(owner, &body.previous_id()?)
+        })
+        .unwrap_or(false);
+    let (action, target) = models.resolve(plan, &original);
+    let decision = Decision {
+        plan,
+        action,
+        requested: original.chars().take(256).collect(),
+        routed: target.unwrap_or(&original).chars().take(256).collect(),
+        effort,
+    };
+    let replacement = if let Some(target) = target {
+        let range = body.model_range(&wire).ok_or_else(fault)?;
+        let encoded = serde_json::to_vec(target).map_err(|_| fault())?;
+        // 复用收到的缓冲区，跨容量边界时只申请差额
+        wire.try_reserve_exact(encoded.len().saturating_sub(range.len()))
+            .map_err(|_| fault())?;
+        wire.splice(range, encoded);
+        Some(wire)
+    } else {
+        None
+    };
+    Ok(Some(Routing {
+        decision,
+        replacement,
+    }))
+}
+
 async fn route(
-    mut call: RequestCall,
+    RoutingCall { mut call, wire }: RoutingCall,
     settings: Arc<Settings>,
     modes: Option<Arc<Modes>>,
     records: Arc<History>,
@@ -75,6 +151,7 @@ async fn route(
             "/v1/responses" | "/v1/messages" | "/v1/chat/completions"
         )
     {
+        drop(wire);
         return call.next.run(call.request).await;
     }
     let snapshot = settings.read(&call.host, false).await?;
@@ -84,58 +161,41 @@ async fn route(
         .as_ref()
         .is_some_and(|m| m.applies_to(&head.client_key_id))
     {
+        drop(wire);
         return call.next.run(call.request).await;
     }
     let continuation = modes
         .filter(|_| head.protocol == "openai")
         .map(|modes| (modes, head.client_key_id.clone()));
     let protocol = head.protocol.clone();
-    let wire = std::mem::take(&mut call.request.body);
-    // 大请求的解析和序列化不阻塞 RPC 会话，范围内及放行请求都沿用原始正文
     let history = continuation.clone();
-    let (wire, change, decision) = tokio::task::spawn_blocking(move || {
-        let Ok(mut body) = serde_json::from_slice::<Value>(&wire) else {
-            return (wire, None, None);
-        };
-        let Some(original) = body["model"].as_str() else {
-            return (wire, None, None);
-        };
-        let plan = mode::detect(&body, &protocol)
-            .or_else(|| {
-                let (modes, owner) = history.as_ref()?;
-                modes.previous(owner, body["previous_response_id"].as_str()?)
-            })
-            .unwrap_or(false);
-        let Some(models) = snapshot.models.as_ref() else {
-            return (wire, None, None);
-        };
-        let (action, target) = models.resolve(plan, original);
-        let decision = Decision {
-            plan,
-            action,
-            requested: original.chars().take(256).collect(),
-            routed: target.unwrap_or(original).chars().take(256).collect(),
-            effort: mode::effort(&body, &protocol),
-        };
-        let Some(target) = target else {
-            return (wire, None, Some(decision));
-        };
-        body["model"] = Value::String(target.to_owned());
-        (Vec::new(), Some(serde_json::to_vec(&body)), Some(decision))
-    })
-    .await
-    .map_err(|_| fault())?;
-    let plan = decision.map(|d| {
-        let plan = d.plan;
-        records.start(head, d);
-        plan
-    });
-    match change {
-        Some(new) => call.request.replace_body(new.map_err(|_| fault())?),
-        None => call.request.body = wire,
+    let small = wire.len() <= 32 * 1024;
+    let resolve = move || {
+        let models = snapshot.models.as_ref().ok_or_else(fault)?;
+        decide(wire, models, &protocol, history.as_ref())
+    };
+    // 小请求省掉线程切换，大请求移出 RPC 事件循环
+    let result = if small {
+        resolve()?
+    } else {
+        tokio::task::spawn_blocking(resolve)
+            .await
+            .map_err(|_| fault())??
+    };
+    let Some(Routing {
+        decision,
+        replacement,
+    }) = result
+    else {
+        return call.next.run(call.request).await;
+    };
+    let plan = decision.plan;
+    records.start(head, decision);
+    if let Some(bytes) = replacement {
+        call.request.replace_body(bytes);
     }
     // 未读的响应句柄能由宿主直接交付，逐帧观察会让整个响应事件受 RPC 窗口限制
-    let (Some((modes, client)), Some(plan)) = (continuation, plan) else {
+    let Some((modes, client)) = continuation else {
         return call.next.run(call.request).await;
     };
     let mut response = call.next.run(call.request).await?;

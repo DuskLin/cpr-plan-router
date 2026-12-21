@@ -1305,3 +1305,103 @@ async fn sqlite_flushes_pending_records_on_normal_shutdown() {
     assert_eq!(rows[0]["id"], "last");
     assert_eq!(rows[0]["outcome"]["status"], "succeeded");
 }
+
+impl Peer {
+    async fn raw_responses(&mut self, wire: Vec<u8>) {
+        self.call(Stage::Request, json!({
+            "settings_sources":{}, "client_key_id":"key", "account_group_ids":[],
+            "request_id":"raw","mount":"request","operation":"generate",
+            "protocol":"openai","endpoint":"/v1/responses","model":"entry","transport":"http_sse"
+        }), wire).await;
+    }
+}
+
+#[tokio::test]
+async fn large_fallback_replaces_only_the_top_level_model_token() {
+    let mut p = Peer::start().await;
+    let target = "计划/\"longer\\id";
+    p.save(draft(target, "worker", None), 1).await;
+    let before = br#" { "ext" : { "model": "entry", "n": 1.0000e+09 }, "mo\u0064el" : "#;
+    let after = br#" , "input" : [{"type":"function_call_output","output":""#;
+    let end = br#""}, {"role":"developer","content":[{"type":"input_text","text":"\u003ccollaboration_mode># Plan Mode\n\u003c/collaboration_mode>"}]}, {"role":"assistant","content":"Exited Plan Mode"}, {"type":"configuration_update","reasoning":{"effort":"xhigh"}}], "instructions":"Exited Plan Mode", "stream":true }   "#;
+    let size = 34 * 1024 * 1024;
+    let mut wire = [before.as_slice(), br#""en\u0074ry""#, after].concat();
+    wire.resize(wire.len() + size, b'x');
+    wire.extend_from_slice(end);
+    p.raw_responses(wire).await;
+    let (id, params, payload) = p.callback("host.middleware.next").await;
+    assert_eq!(params["body"], "replace");
+    let model = serde_json::to_vec(target).unwrap();
+    let prefix = [before.as_slice(), &model, after].concat();
+    assert!(payload.starts_with(&prefix));
+    assert_eq!(payload.len(), prefix.len() + size + end.len());
+    assert!(
+        payload[prefix.len()..prefix.len() + size]
+            .iter()
+            .all(|&b| b == b'x')
+    );
+    assert!(payload.ends_with(end));
+    p.finish(id).await;
+    let row = &p.records().await[0];
+    assert_eq!(row["decision"]["plan"], true);
+    assert_eq!(row["decision"]["effort"], "xhigh");
+    assert_eq!(row["decision"]["routed"], target);
+}
+
+#[tokio::test]
+async fn fallback_preserves_extensions_and_uses_the_last_valid_effort() {
+    let mut p = Peer::start().await;
+    p.save(draft("P", "N", None), 1).await;
+    let before = br##"{"input":[{"role":"user","content":"# pLaN mOdE is active"},null,{"role":"tool","content":"Exited Plan Mode"},{"type":"configuration_\u0075pdate","reasoning":{"effort":"max"}},{"type":"configuration_update","reasoning":{"effort":null}}],"reasoning":{"effort":"low"},"other":{"model":"entry","x":12345678901234567890123456789},"model" : "##;
+    p.raw_responses([before.as_slice(), br#""entry" }"#].concat())
+        .await;
+    let (id, params, payload) = p.callback("host.middleware.next").await;
+    assert_eq!(params["body"], "replace");
+    assert_eq!(payload, [before.as_slice(), br#""P" }"#].concat());
+    p.finish(id).await;
+    assert_eq!(p.records().await[0]["decision"]["effort"], "max");
+}
+
+#[tokio::test]
+async fn incomplete_or_ambiguous_model_is_not_patched() {
+    let mut p = configured().await;
+    for wire in [
+        r#"{"model":"entry","input":["x"]"#,
+        r#"{"model":"entry"} {}"#,
+        r#"{"model":"entry","mo\u0064el":"worker"}"#,
+        r#"{"other":{"model":"entry"}}"#,
+        r#"{"model":null}"#,
+    ] {
+        p.raw_responses(wire.as_bytes().to_vec()).await;
+        p.preserved().await;
+    }
+    assert!(p.records().await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn marker_filter_keeps_escaped_fields_and_does_not_join_unrelated_turns() {
+    let mut p = configured().await;
+    for marker in [
+        "PLAn mode is active",
+        "plan MOde IS ACTIVE",
+        "PLAN Mode is active",
+        "PlAn mOdE iS aCtIvE",
+    ] {
+        p.routed(
+            json!({"model":"entry","messages":[{"role":"user","content":marker}]}),
+            "anthropic",
+            "planner",
+        )
+        .await;
+    }
+    let wire = br#"{"model":"entry","input":[{"role":"user","content":"<collaboration_mode># Plan Mode\n</collaboration_mode>"},{"role":"assistant","content":"ok"},{"role":"user","content":"hello"}]}"#;
+    p.raw_responses(wire.to_vec()).await;
+    let (id, result) = p.next().await;
+    assert_eq!(result["model"], "worker");
+    p.finish(id).await;
+    let wire = br#"{"model":"entry","input":[{"role":"developer","content":"<Collaboration_Mode># Default Mode"},{"role":"user","content":[{"type":"input_text","text":"\u0050lan\u0020mode is active"}]}]}"#;
+    p.raw_responses(wire.to_vec()).await;
+    let (id, result) = p.next().await;
+    assert_eq!(result["model"], "planner");
+    p.finish(id).await;
+}

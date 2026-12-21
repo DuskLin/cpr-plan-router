@@ -1,6 +1,8 @@
 //! 按消息顺序读取客户端模式标记，工具结果和助手回复不参与判断
 
-use serde_json::Value;
+mod request;
+
+pub use request::Request;
 
 fn heading(s: &str) -> Option<bool> {
     let title = s.trim().trim_start_matches('#').trim_start();
@@ -107,99 +109,24 @@ fn inspect(text: &str, source: Source, mode: &mut Option<bool>) {
     }
     for raw in text.lines() {
         let line = raw.trim();
-        let prefix = line[..line.floor_char_boundary(192.min(line.len()))].to_ascii_lowercase();
-        let marker = prefix
-            .strip_prefix("<system-reminder>")
-            .unwrap_or(&prefix)
-            .trim_start()
-            .trim_start_matches('#')
-            .trim_start();
-        if marker.starts_with("plan mode is active") || marker.starts_with("exited plan mode") {
-            *mode = Some(marker.rfind("plan mode is active") > marker.rfind("exited plan mode"));
+        let prefix = &line[..line.floor_char_boundary(192.min(line.len()))];
+        const REMINDER: &str = "<system-reminder>";
+        let marker = if starts_with_ignore_case(prefix, REMINDER) {
+            &prefix[REMINDER.len()..]
+        } else {
+            prefix
+        };
+        let marker = marker.trim_start().trim_start_matches('#').trim_start();
+        const ENTER: &str = "plan mode is active";
+        const EXIT: &str = "exited plan mode";
+        if starts_with_ignore_case(marker, ENTER) || starts_with_ignore_case(marker, EXIT) {
+            let lower = marker.to_ascii_lowercase();
+            *mode = Some(lower.rfind(ENTER) > lower.rfind(EXIT));
         }
     }
 }
 
-fn content(value: &Value, source: Source, mode: &mut Option<bool>) {
-    if let Some(s) = value.as_str() {
-        inspect(s, source, mode);
-    } else if let Some(parts) = value.as_array() {
-        for part in parts {
-            if matches!(part["type"].as_str(), Some("input_text" | "text"))
-                && let Some(s) = part["text"].as_str()
-            {
-                inspect(s, source, mode);
-            }
-        }
-    }
-}
-
-pub fn detect(body: &Value, protocol: &str) -> Option<bool> {
-    let mut mode = None;
-    for name in ["system", "instructions"] {
-        content(&body[name], Source::Instruction, &mut mode);
-    }
-    let items = &body[if protocol == "openai" {
-        "input"
-    } else {
-        "messages"
-    }];
-    let Some(messages) = items.as_array() else {
-        return mode;
-    };
-    for (index, msg) in messages.iter().enumerate() {
-        if !matches!(msg["type"].as_str(), None | Some("message")) {
-            continue;
-        }
-        match msg["role"].as_str() {
-            Some("developer" | "system") => {
-                content(&msg["content"], Source::Instruction, &mut mode)
-            }
-            Some("user") => {
-                let source = if protocol == "anthropic" {
-                    Source::ClaudeUser
-                } else if messages
-                    .get(index + 1)
-                    .is_some_and(|next| next["role"] == "user")
-                {
-                    Source::BeforeUser
-                } else {
-                    Source::User
-                };
-                content(&msg["content"], source, &mut mode);
-            }
-            _ => {}
-        }
-    }
-    mode
-}
-
-// 只提取已知档位用于记录，避免把用户提交的任意字段写入历史
-pub fn effort(body: &Value, protocol: &str) -> Option<String> {
-    let value = match protocol {
-        "openai" => body["input"]
-            .as_array()
-            .and_then(|input| {
-                input.iter().rev().find(|item| {
-                    item["type"] == "configuration_update"
-                        && item["reasoning"]["effort"].is_string()
-                })
-            })
-            .map_or(
-                &body["reasoning"]["effort"],
-                |item| &item["reasoning"]["effort"],
-            ),
-        "chat_completions" => &body["reasoning_effort"],
-        "anthropic" => &body["output_config"]["effort"],
-        _ => return None,
-    };
-    value
-        .as_str()
-        .filter(|s| {
-            matches!(
-                *s,
-                "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
-            )
-        })
-        .map(str::to_owned)
+fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|v| v.eq_ignore_ascii_case(prefix))
 }
