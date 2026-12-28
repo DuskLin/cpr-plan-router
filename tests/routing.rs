@@ -71,7 +71,7 @@ impl Peer {
         let Message::Result { result, .. } = p.recv().await.message else {
             panic!("注册失败")
         };
-        assert_eq!(result["contributes"]["middleware"]["version"], 6);
+        assert_eq!(result["contributes"]["middleware"]["version"], 7);
         assert_eq!(result["contributes"]["management"]["version"], 2);
         assert_eq!(result["contributes"]["observer"]["version"], 2);
         p
@@ -198,7 +198,7 @@ impl Peer {
         } else {
             "http_json"
         };
-        self.call(Stage::Request,json!({"settings_sources":{},"client_key_id":key,"account_group_ids":[],"request_id":request_id,"mount":"request","operation":"generate","protocol":protocol,"endpoint":path,"model":body["model"],"transport":transport}),body.to_string().into_bytes()).await
+        self.call(Stage::Request,json!({"account_relation":"unknown","settings_sources":{},"client_key_id":key,"account_group_ids":[],"request_id":request_id,"mount":"request","operation":"generate","protocol":protocol,"endpoint":path,"model":body["model"],"transport":transport}),body.to_string().into_bytes()).await
     }
     async fn next(&mut self) -> (u64, Value) {
         let (id, params, wire) = self.callback("host.middleware.next").await;
@@ -679,7 +679,7 @@ async fn unchanged_model_and_non_generation_preserve_original_bytes() {
         ("query", "/v1/messages/count_tokens"),
         ("generate", "/v1/images/generations"),
     ] {
-        p.call(Stage::Request,json!({"settings_sources":{},"client_key_id":"key","account_group_ids":[],"request_id":"request","mount":"request","operation":operation,"protocol":"openai","endpoint":path,"model":"entry","transport":"http_json"}),b"{}".to_vec()).await;
+        p.call(Stage::Request,json!({"account_relation":"unknown","settings_sources":{},"client_key_id":"key","account_group_ids":[],"request_id":"request","mount":"request","operation":operation,"protocol":"openai","endpoint":path,"model":"entry","transport":"http_json"}),b"{}".to_vec()).await;
         p.preserved().await;
     }
 }
@@ -1309,7 +1309,7 @@ async fn sqlite_flushes_pending_records_on_normal_shutdown() {
 impl Peer {
     async fn raw_responses(&mut self, wire: Vec<u8>) {
         self.call(Stage::Request, json!({
-            "settings_sources":{}, "client_key_id":"key", "account_group_ids":[],
+            "account_relation":"unknown","settings_sources":{}, "client_key_id":"key", "account_group_ids":[],
             "request_id":"raw","mount":"request","operation":"generate",
             "protocol":"openai","endpoint":"/v1/responses","model":"entry","transport":"http_sse"
         }), wire).await;

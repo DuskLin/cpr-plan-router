@@ -39,5 +39,5 @@ jobs:
             fetch application/octet-stream "assets/$id" > "$file"
             echo "${digest#sha256:}  $file" | sha256sum -c -
             tar -xOzf "$file" plugin.json | jq -e --arg version "${tag#v}" \
-              '.name == "plan-router" and .version == $version and .package.protocolVersion == 7'
+              '.name == "plan-router" and .version == $version and .package.protocolVersion == 9 and .contributes.middleware.version == 7'
           done

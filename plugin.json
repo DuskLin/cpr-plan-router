@@ -4,16 +4,16 @@
   "name": "plan-router",
   "displayName": "Plan 模式路由",
   "description": "按 Client Key 应用 Plan 与非 Plan 模型范围，范围外可放行或回退，保留最多 9,999 条请求记录和近 30 天统计",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "license": "Apache-2.0",
   "engines": {
-    "codex-proxy-rs": ">=3.65.0, <4.0.0"
+    "codex-proxy-rs": "=3.70.0"
   },
   "main": "bin/plan-router",
   "runtime": "trustedProcess",
   "contributes": {
     "middleware": {
-      "version": 6,
+      "version": 7,
       "stages": [
         "request"
       ],
