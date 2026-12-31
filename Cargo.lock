@@ -105,7 +105,7 @@ dependencies = [
 [[package]]
 name = "gateway-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=e110812fe1b6726459ce709ec11e7cb4f59c9643#e110812fe1b6726459ce709ec11e7cb4f59c9643"
+source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=8f13e01dc723aa819475e921c8bc2655e00089af#8f13e01dc723aa819475e921c8bc2655e00089af"
 dependencies = [
  "base64",
  "bytes",
@@ -339,7 +339,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plan-router"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "gateway-plugin-sdk",
  "memchr",

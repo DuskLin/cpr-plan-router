@@ -1,6 +1,6 @@
 # CPR Plan Router
 
-本版仅适用于 CPR 3.70.0 正式版。CPR 3.68.1 请保留 [v0.2.4](https://github.com/DuskLin/cpr-plan-router/releases/tag/v0.2.4)。升级前请备份配置和实例数据。
+本版支持 CPR 3.70.0 至 3.71.0 正式版。CPR 3.68.1 请保留 [v0.2.4](https://github.com/DuskLin/cpr-plan-router/releases/tag/v0.2.4)。升级前请备份配置和实例数据。
 
 在 [Codex Proxy RS](https://github.com/zyycn/codex-proxy-rs) 后台多选适用的 Client Key，分别设置 Plan 和非 Plan 的模型范围。请求的模型在当前范围内时，原样转发。超出范围时，每种模式可以单独选择「原样放行」或「回退到指定模型」。
 
@@ -76,7 +76,7 @@ CPR v3.65.0 新装观察插件时默认绑定两种事件，升级时沿用已�
 
 ## 版本升级
 
-在 CPR 插件详情中检查更新，确认切换至 `v0.2.5`。沿用原有的 Key 范围、模型规则和实例数据库。切换后检查[事件观察与响应透传](#事件观察与响应透传)。已有记录保持原来的模式判定。需要保留超过 9,999 条的旧明细时，请在切换前[备份实例数据库](#sqlite-存储)。切回旧版也无法恢复已淘汰的明细。
+在 CPR 插件详情中检查更新，确认切换至 `v0.2.6`。沿用原有的 Key 范围、模型规则和实例数据库。切换后检查[事件观察与响应透传](#事件观察与响应透传)。已有记录保持原来的模式判定。需要保留超过 9,999 条的旧明细时，请在切换前[备份实例数据库](#sqlite-存储)。切回旧版也无法恢复已淘汰的明细。
 
 ### 从 v0.1.0 升级
 
@@ -96,14 +96,14 @@ CPR v3.65.0 新装观察插件时默认绑定两种事件，升级时沿用已�
 
 ## 开发
 
-兼容 CPR 稳定版 `=3.70.0`，要求清单 v2、RPC v9、中间件 v7、观察事件 v2 和管理页面 v2。预发行版（如 `3.66.0-rc.2`）不在这一稳定版范围内，宿主会显示版本警告。构建需要 Rust 1.99.1、C 编译器、Node.js 24 和 pnpm 12.6.0。SDK 和打包 CLI 固定在同一提交。
+兼容 CPR 稳定版 `>=3.70.0, <=3.71.0`，要求清单 v2、RPC v9、中间件 v7、观察事件 v2 和管理页面 v2。预发行版（如 `3.66.0-rc.2`）不在这一稳定版范围内，宿主会显示版本警告。构建需要 Rust 1.99.1、C 编译器、Node.js 24 和 pnpm 12.6.0。SDK 和打包 CLI 固定在同一提交。
 
 ```sh
 (cd frontend && pnpm install --frozen-lockfile && pnpm lint && pnpm build)
 cargo fmt --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --locked
-cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev e110812fe1b6726459ce709ec11e7cb4f59c9643 codex-proxy-plugin-cli
+cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev 8f13e01dc723aa819475e921c8bc2655e00089af codex-proxy-plugin-cli
 bash scripts/package
 ```
 
